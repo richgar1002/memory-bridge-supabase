@@ -1,6 +1,6 @@
-# 🧠 Memory Bridge - Production Edition
+# 🧠 Memory Bridge - Beta Edition
 
-**Complete, production-ready memory system with bi-directional sync.**
+**Multi-user memory system with bi-directional sync, agent task queue, and Supabase storage.**
 
 ---
 
@@ -216,13 +216,54 @@ mypy .
 
 ## Status
 
-| Feature | Status |
-|---------|--------|
-| CRUD Operations | ✅ |
-| Bi-directional Sync | ✅ |
-| Error Handling | ✅ |
-| Retry Logic | ✅ |
-| JWT Auth | ✅ |
-| PostgreSQL FTS | ✅ |
-| CI/CD | ✅ |
-| Test Suite | ✅ |
+| Feature | Status | Notes |
+|---------|--------|-------|
+| CRUD Operations | ✅ | |
+| Bi-directional Sync | ✅ | Obsidian → Supabase; Notion ↔ Supabase |
+| Error Handling | ✅ | |
+| Retry Logic | ✅ | Task queue retry semantics clarified |
+| JWT Auth | ✅ | Bearer token, differentiated error messages |
+| PostgreSQL FTS | ✅ | |
+| Test Suite | ✅ | Run with `python -m pytest` |
+| Agent Task Queue | ✅ | agent_tasks table + claim_next_task RPC |
+| Ownership Enforcement | ✅ | DB triggers on sync_links/events/conflicts |
+| Webhook HMAC Verification | ✅ | HMAC-SHA256 with constant-time compare |
+
+---
+
+## Auth Model
+
+The API uses JWT Bearer token authentication via Supabase Auth. Endpoints that require auth receive the token via the `Authorization: Bearer <token>` header.
+
+`get_user_id()` error handling differentiates:
+- **Missing header** → 401 `"Missing authorization header"`
+- **Malformed header** → 401 `"Invalid authorization header format"`
+- **Invalid/expired token** → 401 `"Invalid token"`
+- **Auth service failure** → 401 `"Authentication failed"`
+
+## Task Queue Semantics
+
+`retry_count` reflects how many times a task has been **claimed** (transitioned from `pending` → `running`), not a traditional retry attempt count. Each call to `claim_next_task` increments `retry_count` before returning.
+
+To re-queue a failed task, the caller must explicitly call `reset_task`. Otherwise, a task that fails can be reclaimed by the same or another agent, incrementing `retry_count` each time.
+
+Agents should set a `max_retries` ceiling and abandon tasks that exceed it.
+
+## Sync Deletion Behavior
+
+**Obsidian deletions** are detected by comparing stored `sync_links` (provider=`obsidian`) against the current vault contents. Notes no longer present in the vault are soft-deleted (memory archived, sync_link marked `orphaned`).
+
+**Notion deletions** are handled via webhook events and result in soft-deletion of the linked memory.
+
+## Webhook Signature Verification
+
+Notion webhook signatures are verified using **HMAC-SHA256** with constant-time comparison (`hmac.compare_digest`). The expected header format is `v0=<hex_digest>` where the digest is HMAC-SHA256 of the raw request body using the configured webhook secret.
+
+## Database Migrations
+
+New schema objects (agent_tasks table, claim_next_task RPC, ownership triggers, realtime publications) are provided in `supabase/migrations/`:
+
+- `002_queue_realtime.sql` — task queue, RPCs, realtime publications
+- `003_ownership_enforcement.sql` — DB triggers enforcing ownership consistency
+
+Run migrations in order after the existing `001_hub_upgrade.sql`.
