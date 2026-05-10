@@ -712,15 +712,24 @@ class NotionSync:
                     )
 
                     # Replace body safely: archive existing blocks, then append fresh blocks.
-                    # If this fails after archiving, we could restore but for now we log and continue.
+                    # If appending fails after archiving, the page is left in a clean (empty-body)
+                    # state. Log the failure so it can be manually reconciled; do not silently
+                    # continue with stale content.
                     new_blocks = self._content_to_blocks(content)
                     try:
                         self._archive_all_top_level_blocks(page_id)
                         self._append_blocks_in_batches(page_id, new_blocks)
                     except Exception as e:
-                        logger.error("Failed to update blocks for page %s after archiving: %s", page_id, e)
+                        logger.error(
+                            "Block update failed for page %s after archiving prior blocks: %s. "
+                            "Page body is now empty; manual reconciliation required.",
+                            page_id, e
+                        )
                         stats["failed"] += 1
-                        stats["errors"].append(f"Block update failed for {page_id}: {e}")
+                        stats["errors"].append(
+                            f"Block update failed for {page_id} after archive: {e}. "
+                            "Page may need manual repair."
+                        )
                         continue
 
                     # Persist updated sync hash
