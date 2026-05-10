@@ -3,6 +3,8 @@ Memory Bridge - Vector Embeddings
 Add semantic search using Ollama embeddings
 """
 
+import hashlib
+import re
 from supabase import create_client
 import requests
 import os
@@ -110,7 +112,7 @@ def semantic_search(supabase, user_id: str, query: str, limit: int = 5):
 
 
 def cosine_similarity(a: list, b: list) -> float:
-    """Calculate cosine similarity between two vectors"""
+    """Calculate cosine similarity between two vectors."""
     dot_product = sum(x * y for x, y in zip(a, b))
     magnitude_a = sum(x * x for x in a) ** 0.5
     magnitude_b = sum(x * x for x in b) ** 0.5
@@ -119,6 +121,81 @@ def cosine_similarity(a: list, b: list) -> float:
         return 0
 
     return dot_product / (magnitude_a * magnitude_b)
+
+
+def chunk_text(text: str, max_tokens: int = 256, overlap: int = 32) -> list:
+    """Split text into chunks of approximately max_tokens tokens.
+
+    Uses a simple character-based split as a baseline. Each chunk is returned
+    as a string. Overlap allows adjacent chunks to share boundary context.
+    """
+    if not text or not text.strip():
+        return []
+
+    text = text.strip()
+    chunk_size = max(256, max_tokens * 4)  # rough char estimate
+    overlap_chars = max(0, overlap * 4)
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + chunk_size
+        chunk = text[start:end]
+        chunks.append(chunk)
+        start += chunk_size - overlap_chars
+        if start >= len(text):
+            break
+
+    return chunks if chunks else [text]
+
+
+def compute_chunk_hash(text: str, chunk_index: int = 0) -> str:
+    """Return SHA-256 hex digest of text + chunk_index for change detection."""
+    return hashlib.sha256(f"{chunk_index}:{text}".encode()).hexdigest()
+
+
+def embed_memory_chunks(
+    memory_client,
+    memory_id: str,
+    title: str,
+    content: str,
+    model: str = "nomic-embed-text",
+    max_tokens: int = 256,
+    overlap: int = 32,
+    force: bool = False,
+) -> int:
+    """Chunk memory content and store vector embeddings.
+
+    Returns the number of chunks successfully embedded. Skips unchanged chunks
+    unless force=True.
+    """
+    full_text = f"{title}\n\n{content}"
+    chunks = chunk_text(full_text, max_tokens=max_tokens, overlap=overlap)
+
+    existing = memory_client.get_embeddings_for_memory(memory_id) or []
+    existing_hashes = {e.get("chunk_hash") for e in existing if e.get("chunk_hash")}
+
+    count = 0
+    for i, chunk in enumerate(chunks):
+        chunk_hash = compute_chunk_hash(chunk, i)
+        if not force and chunk_hash in existing_hashes:
+            continue
+
+        embedding = get_embedding(chunk, model=model)
+        if not embedding:
+            continue
+
+        memory_client.create_embedding(
+            memory_id=memory_id,
+            chunk_hash=chunk_hash,
+            chunk_index=i,
+            chunk_text=chunk[:500],
+            embedding_vector=embedding,
+            model=model,
+        )
+        count += 1
+
+    return count
 
 
 def hybrid_search(supabase, user_id: str, query: str, limit: int = 5):

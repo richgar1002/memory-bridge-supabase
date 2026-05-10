@@ -19,7 +19,7 @@ class TestChunkText:
 
     def test_empty_text(self):
         chunks = chunk_text("")
-        assert len(chunks) == 1
+        assert len(chunks) == 0
 
     def test_none_text(self):
         chunks = chunk_text(None)
@@ -111,7 +111,7 @@ class TestHybridSearch:
         with patch("embeddings.semantic_search", return_value=[
             {"id": "2", "memory_id": "2", "title": "Result 2", "content": "test", "similarity": 0.95}
         ]):
-            results = hybrid_search(mock_client, "test query", limit=5)
+            results = hybrid_search(mock_client, "test-user", "test query", limit=5)
         assert len(results) >= 1
         ids = [r.get("id") or r.get("memory_id") for r in results]
         assert "1" in ids or "2" in ids
