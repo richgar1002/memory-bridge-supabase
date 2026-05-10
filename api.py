@@ -96,16 +96,6 @@ async def get_current_user(authorization: str = Header(None)) -> AuthenticatedUs
     return AuthenticatedUser(user_id=user.user.id, token=token)
 
 
-def get_client(user_id: str) -> MemoryClient:
-    """Legacy helper — prefer injecting AuthenticatedUser and using create_user_client() instead.
-
-    This still uses SUPABASE_SERVICE_KEY for backward compatibility in contexts
-    where the user's JWT is not yet available. It relies on app-side user_id
-    filtering for isolation, not RLS.
-    """
-    return create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, user_id)
-
-
 # --- Request Models ---
 
 class MemoryCreate(BaseModel):

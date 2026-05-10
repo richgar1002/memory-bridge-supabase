@@ -362,7 +362,10 @@ RETURNS TABLE (
     id UUID,
     agent_name TEXT,
     task_type TEXT,
-    input JSONB
+    input JSONB,
+    priority INTEGER,
+    max_retries INTEGER,
+    retry_count INTEGER
 )
 LANGUAGE plpgsql
 AS $$
@@ -395,8 +398,18 @@ BEGIN
         retry_count = retry_count + 1
     WHERE id = claimed_id;
 
-    -- Return claimed task
-    RETURN QUERY SELECT claimed_id, claimed_agent, claimed_type, claimed_input;
+    -- Return claimed task with current metadata from DB
+    RETURN QUERY
+    SELECT
+        t.id,
+        t.agent_name,
+        t.task_type,
+        t.input,
+        t.priority,
+        t.max_retries,
+        t.retry_count
+    FROM public.agent_tasks t
+    WHERE t.id = claimed_id;
 END;
 $$;
 

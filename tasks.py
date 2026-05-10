@@ -93,6 +93,7 @@ class TaskQueue:
 
         # Build Task directly from the claimed data; do not query running tasks again
         # because that lookup is not scoped to the specific claimed task.
+        # priority, max_retries, and retry_count are now returned by the RPC with real values.
         logger.info("Claimed task %s: %s", claimed.task_id, claimed.task_type)
         return Task(
             id=claimed.task_id,
@@ -100,12 +101,12 @@ class TaskQueue:
             agent_name=claimed.agent_name,
             task_type=claimed.task_type,
             status="running",
-            priority=0,
+            priority=claimed.priority,
             input_data=claimed.input_data,
             output=None,
             error=None,
-            max_retries=3,
-            retry_count=0,
+            max_retries=claimed.max_retries,
+            retry_count=claimed.retry_count,
             created_at=claimed.claimed_at,
             started_at=claimed.claimed_at,
             completed_at=None,

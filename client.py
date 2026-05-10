@@ -51,6 +51,9 @@ class TaskClaim:
     agent_name: str
     task_type: str
     input_data: Dict
+    priority: int
+    max_retries: int
+    retry_count: int
     claimed_at: str
 
 
@@ -534,6 +537,9 @@ class MemoryClient:
                 agent_name=row["agent_name"],
                 task_type=row["task_type"],
                 input_data=row.get("input", {}),
+                priority=row.get("priority", 0),
+                max_retries=row.get("max_retries", 3),
+                retry_count=row.get("retry_count", 0),
                 claimed_at=datetime.now(timezone.utc).isoformat(),
             )
         except Exception as e:

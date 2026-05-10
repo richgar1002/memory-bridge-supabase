@@ -212,21 +212,29 @@ class TestRetryCountSemantics:
         return TaskQueue(mock_client, poll_interval=0.1)
 
     def test_claim_task_does_not_invent_retry_count(self, queue, mock_client):
-        """Task built from claim response must use retry_count from the claim response,
-        not a hard-coded value that misrepresents retry semantics."""
+        """Task built from claim response must use real metadata from RPC.
+
+        The retry_count is the claim count as maintained by the database
+        (incremented each time the task is claimed). It is no longer
+        hard-coded to 0.
+        """
         mock_client.claim_task.return_value = MagicMock(
             task_id="task-1",
             agent_name="bridge",
             task_type="sync_obsidian",
             input_data={},
+            priority=2,
+            max_retries=3,
+            retry_count=2,
             claimed_at="2024-01-01T00:00:00Z",
         )
 
         task = queue.claim("bridge")
 
-        # The task should have a consistent retry_count from the response.
-        # The actual meaning is "claim count" - documented in README.
-        assert task.retry_count == 0  # It's set to 0 in claim() since RPC already incremented
+        # retry_count is now the real DB value (had been hard-coded to 0 before)
+        assert task.retry_count == 2
+        assert task.priority == 2
+        assert task.max_retries == 3
 
 
 class TestSubmitTask:

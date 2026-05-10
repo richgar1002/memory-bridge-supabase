@@ -60,6 +60,9 @@ DECLARE
     claimed_agent TEXT;
     claimed_type TEXT;
     claimed_input JSONB;
+    claimed_priority INTEGER;
+    claimed_max_retries INTEGER;
+    claimed_retry_count INTEGER;
 BEGIN
     -- Find and lock the highest-priority pending task for this agent
     SELECT t.id, t.agent_name, t.task_type, t.input
@@ -84,11 +87,19 @@ BEGIN
         retry_count = retry_count + 1
     WHERE id = claimed_id;
 
+    -- Re-read to capture post-update metadata (priority, max_retries, retry_count after increment)
+    SELECT t.priority, t.max_retries, t.retry_count
+    INTO claimed_priority, claimed_max_retries, claimed_retry_count
+    FROM public.agent_tasks t WHERE t.id = claimed_id;
+
     RETURN jsonb_build_object(
         'task_id', claimed_id,
         'agent_name', claimed_agent,
         'task_type', claimed_type,
         'input_data', claimed_input,
+        'priority', claimed_priority,
+        'max_retries', claimed_max_retries,
+        'retry_count', claimed_retry_count,
         'claimed_at', NOW()
     );
 END;
