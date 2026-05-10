@@ -62,7 +62,7 @@ class TestMemoryClient:
 
     def test_get_memories(self, client, mock_supabase):
         """Test getting memories."""
-        mock_supabase.table.return_value.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(
+        mock_supabase.table.return_value.select.return_value.eq.return_value.is_.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(
             data=[
                 {"id": "mem-1", "title": "Memory 1"},
                 {"id": "mem-2", "title": "Memory 2"},
@@ -72,10 +72,14 @@ class TestMemoryClient:
         assert len(result) == 2
 
     def test_get_memories_with_collection_filter(self, client, mock_supabase):
-        """Test getting memories filtered by collection."""
+        """Test getting memories filtered by collection.
+
+        The query reassigns to a second builder after calling .eq(collection_id).
+        The mock needs .execute() on that second builder to return data.
+        """
         mock_table = MagicMock()
         mock_supabase.table.return_value = mock_table
-        mock_table.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(
+        mock_table.select.return_value.eq.return_value.is_.return_value.order.return_value.limit.return_value.eq.return_value.execute.return_value = MagicMock(
             data=[{"id": "mem-1", "title": "Memory 1"}]
         )
         result = client.get_memories(collection_id="col-1")
