@@ -3,19 +3,62 @@ Memory Bridge API - Production REST API
 FastAPI server with JWT auth, background tasks, agent task queue, conflict resolution.
 """
 
+import uuid
+import logging
+import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Optional, List
 
-from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks, Request
 from pydantic import BaseModel
-import logging
-
-from dataclasses import dataclass
 
 from supabase import create_client, Client
 from client import create_memory_client, MemoryClient
 
+# Module-level logger
 logger = logging.getLogger(__name__)
+
+# Request-scoped correlation ID set by middleware
+_request_id_var: ContextVar[str] = ContextVar("request_id", default="no-request-id")
+
+
+def get_request_id() -> str:
+    """Return the current request's correlation ID."""
+    return _request_id_var.get()
+
+
+def _configure_logging() -> None:
+    """Configure structured logging with request_id per log record.
+
+    Idempotent: only adds the handler once (safe for reload/re-import).
+    """
+    # Guard against duplicate handlers on reload/re-import
+    for handler in logging.root.handlers[:]:
+        if isinstance(handler, logging.StreamHandler) and handler.formatter:
+            fmt = handler.formatter._fmt or ""
+            if "[%(request_id)s]" in fmt:
+                return
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s [%(request_id)s] %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    ))
+    # Inject request_id into every LogRecord
+    class RequestIDFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            record.request_id = _request_id_var.get()
+            return True
+
+    handler.addFilter(RequestIDFilter())
+    logging.root.addHandler(handler)
+    logging.root.setLevel(logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
 
 SUPABASE_URL = None
 SUPABASE_SERVICE_KEY = None
@@ -31,6 +74,7 @@ class AuthenticatedUser:
 async def lifespan(app: FastAPI):
     global SUPABASE_URL, SUPABASE_SERVICE_KEY
     import os
+    _configure_logging()
     SUPABASE_URL = os.getenv("SUPABASE_URL")
     SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
@@ -39,6 +83,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Memory Bridge API", version="2.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    """Set per-request correlation ID and expose in response header."""
+    request_id = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    request.state.request_id = request_id
+    token = _request_id_var.set(request_id)
+    try:
+        response = await call_next(request)
+    finally:
+        _request_id_var.reset(token)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 def get_supabase_admin() -> Client:
@@ -62,18 +120,19 @@ def create_user_client(user_id: str, user_token: str) -> MemoryClient:
     return client
 
 
-async def get_current_user(authorization: str = Header(None)) -> AuthenticatedUser:
-    """Dependency that returns both user_id and token from the Bearer token.
+async def get_current_user(
+    authorization: str = Header(None),
+) -> AuthenticatedUser:
+    """Dependency: validate Bearer token and return authenticated user context.
 
-    This is the primary auth dependency for all user-scoped endpoints.
-    It validates the token using the service-role client (bypasses RLS for
-    validation only) and returns a AuthenticatedUser with the user's JWT.
-    The token is then used to create a user-scoped client for data operations.
+    Uses service-role client only for JWT validation, then passes the user's
+    JWT to the data layer so RLS enforces isolation.
 
-    Distinguishes:
-    - Missing or malformed authorization header -> 401 with specific message
-    - Valid token but no associated user -> 401 "Invalid token"
-    - Auth service failure -> 401 "Authentication failed"
+    Error responses:
+    - Missing header         -> 401 "Missing authorization header"
+    - Malformed header       -> 401 "Invalid authorization header format"
+    - Invalid/expired token  -> 401 "Invalid token"
+    - Auth service failure   -> 401 "Authentication failed"
     """
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing authorization header")
@@ -106,78 +165,92 @@ class MemoryCreate(BaseModel):
     collection_id: Optional[str] = None
     metadata: Optional[dict] = None
 
+
 class MemoryUpdate(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     tags: Optional[List[str]] = None
     metadata: Optional[dict] = None
 
+
 class CollectionCreate(BaseModel):
     name: str
     description: Optional[str] = None
+
 
 class SearchRequest(BaseModel):
     query: str
     limit: int = 10
 
+
 class SemanticSearchRequest(BaseModel):
     query: str
-    limit: int = 10
-    model: str = "nomic-embed-text"
+    model: Optional[str] = "nomic-embed-text"
+    limit: int = 5
+
 
 class EmbedMemoryRequest(BaseModel):
     memory_id: str
-    model: str = "nomic-embed-text"
-    max_chunk_tokens: int = 512
-    chunk_overlap: int = 64
+    model: Optional[str] = "nomic-embed-text"
+    max_chunk_tokens: Optional[int] = 256
+    chunk_overlap: Optional[int] = 32
     force: bool = False
+
+
+class DerivedMemoryCreateRequest(BaseModel):
+    parent_memory_id: str
+    kind: str
+    content: str
+    title: Optional[str] = None
+    model_name: Optional[str] = None
+    agent_name: Optional[str] = None
+    metadata: Optional[dict] = None
+
 
 class LoginRequest(BaseModel):
     email: str
     password: str
 
+
 class SignupRequest(BaseModel):
     email: str
     password: str
 
+
+class TaskCreateRequest(BaseModel):
+    agent_name: str
+    task_type: str
+    input_data: Optional[dict] = None
+    priority: Optional[int] = 0
+
+
+class TaskClaimRequest(BaseModel):
+    agent_name: str
+    task_type: Optional[str] = None
+
+
+class TaskCompleteRequest(BaseModel):
+    output: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class ConflictResolveRequest(BaseModel):
+    strategy: str
+    resolved_content: Optional[str] = None
+
+
 class ObsidianSyncRequest(BaseModel):
     vault_path: str
     force: bool = False
+
 
 class NotionSyncRequest(BaseModel):
     notion_token: str
     database_id: str
     force: bool = False
 
-class TaskCreateRequest(BaseModel):
-    agent_name: str
-    task_type: str
-    input_data: Optional[dict] = None
-    priority: int = 0
 
-class TaskClaimRequest(BaseModel):
-    agent_name: str
-    task_type: Optional[str] = None
-
-class TaskCompleteRequest(BaseModel):
-    output: Optional[dict] = None
-    error: Optional[str] = None
-
-class ConflictResolveRequest(BaseModel):
-    strategy: str
-    resolved_content: Optional[str] = None
-
-class DerivedMemoryCreateRequest(BaseModel):
-    parent_memory_id: str
-    kind: str
-    title: Optional[str] = None
-    content: str
-    model_name: Optional[str] = None
-    agent_name: Optional[str] = None
-    metadata: Optional[dict] = None
-
-
-# --- Auth ---
+# --- Auth Endpoints ---
 
 @app.post("/auth/login")
 async def login(request: LoginRequest) -> dict:
@@ -213,7 +286,9 @@ async def signup(request: SignupRequest) -> dict:
 # --- Collections ---
 
 @app.post("/collections")
-async def create_collection(request: CollectionCreate, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def create_collection(
+    request: CollectionCreate, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     return client.create_collection(request.name, request.description)
 
@@ -225,7 +300,9 @@ async def get_collections(user: AuthenticatedUser = Depends(get_current_user)) -
 
 
 @app.delete("/collections/{collection_id}")
-async def delete_collection(collection_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def delete_collection(
+    collection_id: str, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     client.delete_collection(collection_id)
     return {"status": "deleted"}
@@ -234,7 +311,9 @@ async def delete_collection(collection_id: str, user: AuthenticatedUser = Depend
 # --- Memories ---
 
 @app.post("/memories")
-async def create_memory(request: MemoryCreate, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def create_memory(
+    request: MemoryCreate, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     return client.create_memory(
         title=request.title,
@@ -268,7 +347,9 @@ async def get_memory(memory_id: str, user: AuthenticatedUser = Depends(get_curre
 
 @app.put("/memories/{memory_id}")
 async def update_memory(
-    memory_id: str, request: MemoryUpdate, user: AuthenticatedUser = Depends(get_current_user)
+    memory_id: str,
+    request: MemoryUpdate,
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     client = create_user_client(user.user_id, user.token)
     memory = client.update_memory(
@@ -285,7 +366,9 @@ async def update_memory(
 
 @app.delete("/memories/{memory_id}")
 async def delete_memory(
-    memory_id: str, soft: bool = True, user: AuthenticatedUser = Depends(get_current_user)
+    memory_id: str,
+    soft: bool = True,
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     client = create_user_client(user.user_id, user.token)
     client.delete_memory(memory_id, soft=soft)
@@ -295,14 +378,18 @@ async def delete_memory(
 # --- Search ---
 
 @app.post("/search")
-async def search_memories(request: SearchRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def search_memories(
+    request: SearchRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     results = client.search(request.query, request.limit)
     return {"query": request.query, "results": results, "count": len(results)}
 
 
 @app.post("/search/semantic")
-async def semantic_search_memories(request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def semantic_search_memories(
+    request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     from embeddings import semantic_search
     client = create_user_client(user.user_id, user.token)
     results = semantic_search(client, request.query, limit=request.limit, model=request.model)
@@ -310,7 +397,9 @@ async def semantic_search_memories(request: SemanticSearchRequest, user: Authent
 
 
 @app.post("/search/hybrid")
-async def hybrid_search_memories(request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def hybrid_search_memories(
+    request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     from embeddings import hybrid_search
     client = create_user_client(user.user_id, user.token)
     results = hybrid_search(client, request.query, limit=request.limit, model=request.model)
@@ -320,7 +409,11 @@ async def hybrid_search_memories(request: SemanticSearchRequest, user: Authentic
 # --- Embeddings ---
 
 @app.post("/embed")
-async def embed_memory(request: EmbedMemoryRequest, background_tasks: BackgroundTasks, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def embed_memory(
+    request: EmbedMemoryRequest,
+    background_tasks: BackgroundTasks,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     memory = client.get_memory(request.memory_id)
     if not memory:
@@ -348,7 +441,9 @@ async def embed_memory(request: EmbedMemoryRequest, background_tasks: Background
 # --- Derived Memories ---
 
 @app.post("/derived-memories")
-async def create_derived_memory(request: DerivedMemoryCreateRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def create_derived_memory(
+    request: DerivedMemoryCreateRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     return client.create_derived_memory(
         parent_memory_id=request.parent_memory_id,
@@ -369,13 +464,19 @@ async def get_derived_memories(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[dict]:
     client = create_user_client(user.user_id, user.token)
-    return client.get_derived_memories(parent_memory_id=parent_memory_id, kind=kind, limit=limit)
+    return client.get_derived_memories(
+        parent_memory_id=parent_memory_id, kind=kind, limit=limit
+    )
 
 
 # --- Sync ---
 
 @app.post("/sync/obsidian")
-async def sync_obsidian(request: ObsidianSyncRequest, background_tasks: BackgroundTasks, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def sync_obsidian(
+    request: ObsidianSyncRequest,
+    background_tasks: BackgroundTasks,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
     def run_sync():
         from obsidian_sync import create_obsidian_sync, SyncDirection
         client = create_user_client(user.user_id, user.token)
@@ -388,7 +489,11 @@ async def sync_obsidian(request: ObsidianSyncRequest, background_tasks: Backgrou
 
 
 @app.post("/sync/notion")
-async def sync_notion(request: NotionSyncRequest, background_tasks: BackgroundTasks, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def sync_notion(
+    request: NotionSyncRequest,
+    background_tasks: BackgroundTasks,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
     def run_sync():
         from notion_sync import create_notion_sync, SyncDirection
         from notion_client import Client as NotionClient
@@ -406,13 +511,17 @@ async def sync_notion(request: NotionSyncRequest, background_tasks: BackgroundTa
 # --- Conflicts ---
 
 @app.get("/conflicts")
-async def get_conflicts(status: Optional[str] = None, user: AuthenticatedUser = Depends(get_current_user)) -> List[dict]:
+async def get_conflicts(
+    status: Optional[str] = None, user: AuthenticatedUser = Depends(get_current_user)
+) -> List[dict]:
     client = create_user_client(user.user_id, user.token)
     return client.get_conflicts(status=status)
 
 
 @app.get("/conflicts/{conflict_id}")
-async def get_conflict(conflict_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def get_conflict(
+    conflict_id: str, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     conflict = client.get_conflict(conflict_id)
     if not conflict:
@@ -422,10 +531,14 @@ async def get_conflict(conflict_id: str, user: AuthenticatedUser = Depends(get_c
 
 @app.post("/conflicts/{conflict_id}/resolve")
 async def resolve_conflict(
-    conflict_id: str, request: ConflictResolveRequest, user: AuthenticatedUser = Depends(get_current_user)
+    conflict_id: str,
+    request: ConflictResolveRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     client = create_user_client(user.user_id, user.token)
-    result = client.resolve_conflict(conflict_id, strategy=request.strategy, resolved_content=request.resolved_content)
+    result = client.resolve_conflict(
+        conflict_id, strategy=request.strategy, resolved_content=request.resolved_content
+    )
     if not result:
         raise HTTPException(status_code=404, detail="Conflict not found")
     return result
@@ -433,8 +546,21 @@ async def resolve_conflict(
 
 # --- Agent Tasks ---
 
+@app.get("/tasks/pending")
+async def get_pending_tasks(
+    agent_name: Optional[str] = None,
+    task_type: Optional[str] = None,
+    limit: int = 10,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> List[dict]:
+    client = create_user_client(user.user_id, user.token)
+    return client.get_pending_tasks(agent_name=agent_name, task_type=task_type, limit=limit)
+
+
 @app.post("/tasks")
-async def create_task(request: TaskCreateRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def create_task(
+    request: TaskCreateRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     return client.create_task(
         agent_name=request.agent_name,
@@ -455,8 +581,25 @@ async def get_tasks(
     return client.get_tasks(agent_name=agent_name, status=status, limit=limit)
 
 
+@app.get("/tasks/stats")
+async def get_task_stats(user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+    client = create_user_client(user.user_id, user.token)
+    return client.get_task_stats()
+
+
+@app.get("/tasks/{task_id}")
+async def get_task(task_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+    client = create_user_client(user.user_id, user.token)
+    task = client.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
 @app.post("/tasks/claim")
-async def claim_task(request: TaskClaimRequest, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+async def claim_task(
+    request: TaskClaimRequest, user: AuthenticatedUser = Depends(get_current_user)
+) -> dict:
     client = create_user_client(user.user_id, user.token)
     task = client.claim_task(agent_name=request.agent_name, task_type=request.task_type)
     if not task:
@@ -471,7 +614,9 @@ async def claim_task(request: TaskClaimRequest, user: AuthenticatedUser = Depend
 
 @app.post("/tasks/{task_id}/complete")
 async def complete_task(
-    task_id: str, request: TaskCompleteRequest, user: AuthenticatedUser = Depends(get_current_user)
+    task_id: str,
+    request: TaskCompleteRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     client = create_user_client(user.user_id, user.token)
     success = client.complete_task(task_id, output=request.output, error=request.error)
@@ -498,6 +643,8 @@ async def get_stats(user: AuthenticatedUser = Depends(get_current_user)) -> dict
     return client.get_stats()
 
 
+# --- Health ---
+
 @app.get("/health")
 async def health() -> dict:
     """Basic liveness check. For detailed health use /health/detailed."""
@@ -514,27 +661,3 @@ async def health_detailed() -> dict:
     except Exception as e:
         logger.error("Health check failed: %s", e)
         return {"status": "unhealthy", "version": "2.0.0", "database": "disconnected", "error": str(e)}
-
-
-@app.get("/")
-async def root() -> dict:
-    return {
-        "name": "Memory Bridge API",
-        "version": "2.0.0",
-        "docs": "/docs",
-        "endpoints": [
-            "/auth/login", "/auth/signup",
-            "/memories", "/search", "/search/semantic", "/search/hybrid",
-            "/embed", "/derived-memories",
-            "/sync/obsidian", "/sync/notion",
-            "/conflicts", "/tasks", "/events",
-            "/stats", "/health",
-        ],
-    }
-
-
-if __name__ == "__main__":
-    import uvicorn
-    import os
-    port = int(os.getenv("PORT", "8003"))
-    uvicorn.run(app, host="0.0.0.0", port=port)

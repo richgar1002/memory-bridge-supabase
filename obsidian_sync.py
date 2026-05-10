@@ -56,6 +56,7 @@ class SyncResult:
     updated: int = 0
     skipped: int = 0
     failed: int = 0
+    deleted: int = 0
     errors: List[str] = field(default_factory=list)
     duration_seconds: float = 0.0
 
@@ -460,6 +461,7 @@ class ObsidianSync:
             updated=stats["updated"],
             skipped=stats["skipped"],
             failed=stats["failed"],
+            deleted=stats.get("deleted", 0),
             errors=stats["errors"],
             duration_seconds=duration,
         )

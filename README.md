@@ -93,10 +93,8 @@ results = client.search("EURUSD")
 export SUPABASE_URL=https://your-project.supabase.co
 export SUPABASE_SERVICE_KEY=your-key
 
-# Run server
-python api.py
-# or
-uvicorn api:app --reload
+# Run server with uvicorn
+uvicorn api:app --reload --port 8003
 ```
 
 ### API Authentication
