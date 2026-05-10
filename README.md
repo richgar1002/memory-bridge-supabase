@@ -1,4 +1,4 @@
-# 🧠 Memory Bridge - Beta Edition
+# Memory Bridge - Beta Edition
 
 **Multi-user memory system with bi-directional sync, agent task queue, and Supabase storage.**
 
@@ -7,29 +7,29 @@
 ## Features
 
 ### Core
-- ✅ Collections (folders)
-- ✅ Memories with metadata
-- ✅ Tags
-- ✅ Full-text search (PostgreSQL FTS)
-- ✅ Semantic search (vector embeddings)
-- ✅ User authentication (JWT)
+- [x] Collections (folders)
+- [x] Memories with metadata
+- [x] Tags
+- [x] Full-text search (PostgreSQL FTS)
+- [x] Semantic search (vector embeddings)
+- [x] User authentication (JWT)
 
 ### Sync (Bi-directional)
-- ✅ Obsidian ↔ Supabase
-- ✅ Notion ↔ Supabase
-- ✅ Conflict detection
-- ✅ Content hash tracking
+- [x] Obsidian <-> Supabase
+- [x] Notion <-> Supabase
+- [x] Conflict detection
+- [x] Content hash tracking
 
 ### Error Handling
-- ✅ Automatic retry with backoff
-- ✅ Rate limit handling
-- ✅ Authentication errors
-- ✅ Comprehensive logging
+- [x] Automatic retry with backoff
+- [x] Rate limit handling
+- [x] Authentication errors
+- [x] Comprehensive logging
 
 ### Security
-- ✅ Row-level security (RLS)
-- ✅ User isolation
-- ✅ JWT Bearer token authentication
+- [x] Row-level security (RLS)
+- [x] User isolation
+- [x] JWT Bearer token authentication
 
 ---
 
@@ -175,16 +175,16 @@ print(f"Status: {result.status}")
 
 ```
 memory-bridge-supabase/
-├── api.py              # FastAPI REST API
-├── client.py           # Memory client SDK
-├── obsidian_sync.py    # Obsidian sync adapter
-├── notion_sync.py      # Notion sync adapter
-├── embeddings.py       # Vector embeddings
-├── schema.sql          # Database schema
-├── rls_production.sql # Row-level security
-├── pyproject.toml      # Dependencies
-├── tests/              # Test suite
-└── .github/workflows/  # CI/CD
+|--- api.py              # FastAPI REST API
+|--- client.py           # Memory client SDK
+|--- obsidian_sync.py    # Obsidian sync adapter
+|--- notion_sync.py      # Notion sync adapter
+|--- embeddings.py       # Vector embeddings
+|--- schema.sql          # Database schema
+|--- rls_production.sql # Row-level security
+|--- pyproject.toml      # Dependencies
+|--- tests/              # Test suite
++--- .github/workflows/  # CI/CD
 ```
 
 ---
@@ -218,16 +218,16 @@ mypy .
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| CRUD Operations | ✅ | |
-| Bi-directional Sync | ✅ | Obsidian → Supabase; Notion ↔ Supabase |
-| Error Handling | ✅ | |
-| Retry Logic | ✅ | Task queue retry semantics clarified |
-| JWT Auth | ✅ | Bearer token, differentiated error messages |
-| PostgreSQL FTS | ✅ | |
-| Test Suite | ✅ | Run with `python -m pytest` |
-| Agent Task Queue | ✅ | agent_tasks table + claim_next_task RPC |
-| Ownership Enforcement | ✅ | DB triggers on sync_links/events/conflicts |
-| Webhook HMAC Verification | ✅ | HMAC-SHA256 with constant-time compare |
+| CRUD Operations | [x] | |
+| Bi-directional Sync | [x] | Obsidian -> Supabase; Notion <-> Supabase |
+| Error Handling | [x] | |
+| Retry Logic | [x] | Task queue retry semantics clarified |
+| JWT Auth | [x] | Bearer token, differentiated error messages |
+| PostgreSQL FTS | [x] | |
+| Test Suite | [x] | Run with `python -m pytest` |
+| Agent Task Queue | [x] | agent_tasks table + claim_next_task RPC |
+| Ownership Enforcement | [x] | DB triggers on sync_links/events/conflicts |
+| Webhook HMAC Verification | [x] | HMAC-SHA256 with constant-time compare |
 
 ---
 
@@ -236,16 +236,16 @@ mypy .
 The API uses JWT Bearer token authentication via Supabase Auth. Endpoints that require auth receive the token via the `Authorization: Bearer <token>` header.
 
 `get_current_user()` (the auth dependency) error handling differentiates:
-- **Missing header** → 401 `"Missing authorization header"`
-- **Malformed header** → 401 `"Invalid authorization header format"`
-- **Invalid/expired token** → 401 `"Invalid token"`
-- **Auth service failure** → 401 `"Authentication failed"`
+- **Missing header** -> 401 "Missing authorization header"
+- **Malformed header** -> 401 "Invalid authorization header format"
+- **Invalid/expired token** -> 401 "Invalid token"
+- **Auth service failure** -> 401 "Authentication failed"
 
 **Service-role usage:** `get_supabase_admin()` bypasses RLS and is used only for login/signup and token validation. All user-scoped data operations use `create_user_client()` which authenticates with the user's JWT so that RLS enforces isolation.
 
 ## Task Queue Semantics
 
-`retry_count` reflects how many times a task has been **claimed** (transitioned from `pending` → `running`), not a traditional retry attempt count. Each call to `claim_next_task` increments `retry_count` before returning.
+`retry_count` reflects how many times a task has been **claimed** (transitioned from `pending` -> `running`), not a traditional retry attempt count. Each call to `claim_next_task` increments `retry_count` before returning.
 
 To re-queue a failed task, create a new pending task. Agents should set a `max_retries` ceiling and abandon tasks that exceed it.
 
@@ -263,7 +263,7 @@ Notion webhook signatures are verified using **HMAC-SHA256** with constant-time 
 
 New schema objects (agent_tasks table, claim_next_task RPC, ownership triggers, realtime publications) are provided in `supabase/migrations/`:
 
-- `002_queue_realtime.sql` — task queue, RPCs, realtime publications
-- `003_ownership_enforcement.sql` — DB triggers enforcing ownership consistency
+- `002_queue_realtime.sql` -- task queue, RPCs, realtime publications
+- `003_ownership_enforcement.sql` -- DB triggers enforcing ownership consistency
 
 Run migrations in order after the existing `001_hub_upgrade.sql`.
