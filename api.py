@@ -423,17 +423,11 @@ async def get_conflicts(status: Optional[str] = None, user: AuthenticatedUser = 
 
 @app.get("/conflicts/{conflict_id}")
 async def get_conflict(conflict_id: str, user: AuthenticatedUser = Depends(get_current_user)) -> dict:
-    supabase = get_supabase_admin()
-    try:
-        result = supabase.table("sync_conflicts").select("*").eq("id", conflict_id).eq("user_id", user.user_id).execute()
-        if not result.data:
-            raise HTTPException(status_code=404, detail="Conflict not found")
-        return result.data[0]
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error("Failed to get conflict: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+    client = create_user_client(user.user_id, user.token)
+    conflict = client.get_conflict(conflict_id)
+    if not conflict:
+        raise HTTPException(status_code=404, detail="Conflict not found")
+    return conflict
 
 
 @app.post("/conflicts/{conflict_id}/resolve")

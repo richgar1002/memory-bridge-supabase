@@ -885,6 +885,21 @@ class MemoryClient:
         result = self._retry_with_backoff(op)
         return result.data or []
 
+    def get_conflict(self, conflict_id: str) -> Optional[Dict]:
+        def op():
+            return (
+                self.supabase.table("sync_conflicts")
+                .select("*")
+                .eq("id", conflict_id)
+                .eq("user_id", self.user_id)
+                .limit(1)
+                .execute()
+            )
+
+        result = self._retry_with_backoff(op)
+        data = result.data or []
+        return data[0] if data else None
+
     def resolve_conflict(
         self,
         conflict_id: str,
