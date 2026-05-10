@@ -196,7 +196,7 @@ memory-bridge-supabase/
 pip install -e ".[dev]"
 
 # Run tests
-pytest
+python -m pytest
 
 # Lint
 ruff check .
@@ -235,19 +235,19 @@ mypy .
 
 The API uses JWT Bearer token authentication via Supabase Auth. Endpoints that require auth receive the token via the `Authorization: Bearer <token>` header.
 
-`get_user_id()` error handling differentiates:
+`get_current_user()` (the auth dependency) error handling differentiates:
 - **Missing header** → 401 `"Missing authorization header"`
 - **Malformed header** → 401 `"Invalid authorization header format"`
 - **Invalid/expired token** → 401 `"Invalid token"`
 - **Auth service failure** → 401 `"Authentication failed"`
 
+**Service-role usage:** `get_supabase_admin()` bypasses RLS and is used only for login/signup and token validation. All user-scoped data operations use `create_user_client()` which authenticates with the user's JWT so that RLS enforces isolation.
+
 ## Task Queue Semantics
 
 `retry_count` reflects how many times a task has been **claimed** (transitioned from `pending` → `running`), not a traditional retry attempt count. Each call to `claim_next_task` increments `retry_count` before returning.
 
-To re-queue a failed task, the caller must explicitly call `reset_task`. Otherwise, a task that fails can be reclaimed by the same or another agent, incrementing `retry_count` each time.
-
-Agents should set a `max_retries` ceiling and abandon tasks that exceed it.
+To re-queue a failed task, create a new pending task. Agents should set a `max_retries` ceiling and abandon tasks that exceed it.
 
 ## Sync Deletion Behavior
 
