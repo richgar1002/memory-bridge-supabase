@@ -83,14 +83,6 @@ CREATE POLICY "Users can delete own embeddings" ON public.memory_embeddings
         )
     );
 
--- Function to get current user ID (for use in API)
-CREATE OR REPLACE FUNCTION public.get_current_user_id()
-RETURNS UUID AS $$
-BEGIN
-    RETURN auth.uid();
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
-
 -- Function for search (allows user to search their own memories)
 CREATE OR REPLACE FUNCTION public.search_user_memories(
     search_query TEXT,
@@ -108,11 +100,11 @@ BEGIN
         m.id,
         m.title,
         m.content,
-        ts_rank(m.searchable_text, plainto_tsquery('english', search_query)) AS rank
+        ts_rank(m.searchable, plainto_tsquery('english', search_query)) AS rank
     FROM public.memories m
     WHERE m.user_id = auth.uid()
-        AND m.searchable_text @@ plainto_tsquery('english', search_query)
-    ORDER BY ts_rank(m.searchable_text, plainto_tsquery('english', search_query)) DESC
+        AND m.searchable @@ plainto_tsquery('english', search_query)
+    ORDER BY ts_rank(m.searchable, plainto_tsquery('english', search_query)) DESC
     LIMIT search_limit;
 END;
 $$ LANGUAGE plpgsql;
@@ -129,6 +121,7 @@ ALTER TABLE public.sync_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.memory_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sync_conflicts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.derived_memories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.agent_tasks ENABLE ROW LEVEL SECURITY;
 
 -- Sync Links policies
 DROP POLICY IF EXISTS "Users can manage own sync_links" ON public.sync_links;
@@ -158,6 +151,13 @@ CREATE POLICY "Users can manage own derived_memories" ON public.derived_memories
     USING (auth.uid() = user_id)
     WITH CHECK (auth.uid() = user_id);
 
--- Grant execute on new search functions
+-- Agent Tasks policies
+DROP POLICY IF EXISTS "Users can manage own agent_tasks" ON public.agent_tasks;
+CREATE POLICY "Users can manage own agent_tasks" ON public.agent_tasks
+    FOR ALL
+    USING (auth.uid() = user_id)
+    WITH CHECK (auth.uid() = user_id);
+
+-- Grant execute on search functions
 GRANT EXECUTE ON FUNCTION public.search_memories_fts TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.search_memories_semantic TO anon, authenticated, service_role;
