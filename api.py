@@ -1,26 +1,36 @@
 """
 Memory Bridge API - Production REST API
-FastAPI server with JWT authentication
+FastAPI server with JWT auth, background tasks, agent task queue, conflict resolution.
 """
 
-from fastapi import FastAPI, HTTPException, Depends, Header
-from pydantic import BaseModel
+from contextlib import asynccontextmanager
 from typing import Optional, List
-from datetime import datetime
-import os
+
+from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks
+from pydantic import BaseModel
 import logging
 
 from supabase import create_client, Client
 from client import create_memory_client, MemoryClient
 
-app = FastAPI(title="Memory Bridge API", version="1.0.0")
 logger = logging.getLogger(__name__)
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
+SUPABASE_URL = None
+SUPABASE_SERVICE_KEY = None
 
-if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
-    raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global SUPABASE_URL, SUPABASE_SERVICE_KEY
+    import os
+    SUPABASE_URL = os.getenv("SUPABASE_URL")
+    SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set")
+    yield
+
+
+app = FastAPI(title="Memory Bridge API", version="2.0.0", lifespan=lifespan)
 
 
 def get_supabase_client() -> Client:
@@ -28,25 +38,39 @@ def get_supabase_client() -> Client:
 
 
 async def get_user_id(authorization: str = Header(None)) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid authorization header")
+    """Extract and validate user ID from Bearer token.
+
+    Distinguishes:
+    - Missing or malformed authorization header -> 401 with "Missing or invalid authorization header"
+    - Valid token but no associated user -> 401 with "Invalid token"
+    - Auth service unavailable or other error -> 401 with "Authentication failed"
+    """
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing authorization header")
+
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Invalid authorization header format")
 
     token = authorization.replace("Bearer ", "")
     supabase = get_supabase_client()
 
     try:
         user = supabase.auth.get_user(token)
-        if not user.user:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        return user.user.id
     except Exception as e:
-        logger.error(f"Auth error: {e}")
+        logger.error("Auth service error: %s", e)
         raise HTTPException(status_code=401, detail="Authentication failed")
+
+    if not user or not user.user:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    return user.user.id
 
 
 def get_client(user_id: str) -> MemoryClient:
     return create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, user_id)
 
+
+# --- Request Models ---
 
 class MemoryCreate(BaseModel):
     title: str
@@ -54,42 +78,80 @@ class MemoryCreate(BaseModel):
     tags: List[str] = []
     source: Optional[str] = None
     collection_id: Optional[str] = None
-
+    metadata: Optional[dict] = None
 
 class MemoryUpdate(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     tags: Optional[List[str]] = None
-
+    metadata: Optional[dict] = None
 
 class CollectionCreate(BaseModel):
     name: str
     description: Optional[str] = None
 
-
 class SearchRequest(BaseModel):
     query: str
     limit: int = 10
 
+class SemanticSearchRequest(BaseModel):
+    query: str
+    limit: int = 10
+    model: str = "nomic-embed-text"
+
+class EmbedMemoryRequest(BaseModel):
+    memory_id: str
+    model: str = "nomic-embed-text"
+    max_chunk_tokens: int = 512
+    chunk_overlap: int = 64
+    force: bool = False
 
 class LoginRequest(BaseModel):
     email: str
     password: str
 
-
 class SignupRequest(BaseModel):
     email: str
     password: str
 
-
 class ObsidianSyncRequest(BaseModel):
     vault_path: str
-
+    force: bool = False
 
 class NotionSyncRequest(BaseModel):
     notion_token: str
     database_id: str
+    force: bool = False
 
+class TaskCreateRequest(BaseModel):
+    agent_name: str
+    task_type: str
+    input_data: Optional[dict] = None
+    priority: int = 0
+
+class TaskClaimRequest(BaseModel):
+    agent_name: str
+    task_type: Optional[str] = None
+
+class TaskCompleteRequest(BaseModel):
+    output: Optional[dict] = None
+    error: Optional[str] = None
+
+class ConflictResolveRequest(BaseModel):
+    strategy: str
+    resolved_content: Optional[str] = None
+
+class DerivedMemoryCreateRequest(BaseModel):
+    parent_memory_id: str
+    kind: str
+    title: Optional[str] = None
+    content: str
+    model_name: Optional[str] = None
+    agent_name: Optional[str] = None
+    metadata: Optional[dict] = None
+
+
+# --- Auth ---
 
 @app.post("/auth/login")
 async def login(request: LoginRequest) -> dict:
@@ -104,7 +166,7 @@ async def login(request: LoginRequest) -> dict:
             "user_id": response.user.id,
         }
     except Exception as e:
-        logger.error(f"Login error: {e}")
+        logger.error("Login error: %s", e)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
@@ -115,20 +177,19 @@ async def signup(request: SignupRequest) -> dict:
         response = supabase.auth.sign_up({"email": request.email, "password": request.password})
         return {
             "user_id": response.user.id if response.user else None,
-            "message": "Check email for confirmation"
-            if not response.session
-            else "Account created",
+            "message": "Check email for confirmation" if not response.session else "Account created",
         }
     except Exception as e:
-        logger.error(f"Signup error: {e}")
+        logger.error("Signup error: %s", e)
         raise HTTPException(status_code=400, detail=str(e))
 
+
+# --- Collections ---
 
 @app.post("/collections")
 async def create_collection(request: CollectionCreate, user_id: str = Depends(get_user_id)) -> dict:
     client = get_client(user_id)
-    collection = client.create_collection(request.name, request.description)
-    return collection
+    return client.create_collection(request.name, request.description)
 
 
 @app.get("/collections")
@@ -144,25 +205,30 @@ async def delete_collection(collection_id: str, user_id: str = Depends(get_user_
     return {"status": "deleted"}
 
 
+# --- Memories ---
+
 @app.post("/memories")
 async def create_memory(request: MemoryCreate, user_id: str = Depends(get_user_id)) -> dict:
     client = get_client(user_id)
-    memory = client.create_memory(
+    return client.create_memory(
         title=request.title,
         content=request.content,
         tags=request.tags,
         source=request.source,
         collection_id=request.collection_id,
+        metadata=request.metadata,
     )
-    return memory
 
 
 @app.get("/memories")
 async def get_memories(
-    collection_id: Optional[str] = None, limit: int = 50, user_id: str = Depends(get_user_id)
+    collection_id: Optional[str] = None,
+    limit: int = 50,
+    status: Optional[str] = None,
+    user_id: str = Depends(get_user_id),
 ) -> List[dict]:
     client = get_client(user_id)
-    return client.get_memories(collection_id, limit)
+    return client.get_memories(collection_id=collection_id, limit=limit, status=status)
 
 
 @app.get("/memories/{memory_id}")
@@ -180,7 +246,11 @@ async def update_memory(
 ) -> dict:
     client = get_client(user_id)
     memory = client.update_memory(
-        memory_id, title=request.title, content=request.content, tags=request.tags
+        memory_id,
+        title=request.title,
+        content=request.content,
+        tags=request.tags,
+        metadata=request.metadata,
     )
     if not memory:
         raise HTTPException(status_code=404, detail="Memory not found")
@@ -188,11 +258,15 @@ async def update_memory(
 
 
 @app.delete("/memories/{memory_id}")
-async def delete_memory(memory_id: str, user_id: str = Depends(get_user_id)) -> dict:
+async def delete_memory(
+    memory_id: str, soft: bool = True, user_id: str = Depends(get_user_id)
+) -> dict:
     client = get_client(user_id)
-    client.delete_memory(memory_id)
-    return {"status": "deleted"}
+    client.delete_memory(memory_id, soft=soft)
+    return {"status": "deleted", "soft": soft}
 
+
+# --- Search ---
 
 @app.post("/search")
 async def search_memories(request: SearchRequest, user_id: str = Depends(get_user_id)) -> dict:
@@ -201,37 +275,204 @@ async def search_memories(request: SearchRequest, user_id: str = Depends(get_use
     return {"query": request.query, "results": results, "count": len(results)}
 
 
-@app.post("/sync/obsidian")
-async def sync_obsidian(request: ObsidianSyncRequest, user_id: str = Depends(get_user_id)) -> dict:
-    from obsidian_sync import create_obsidian_sync, SyncDirection
-
+@app.post("/search/semantic")
+async def semantic_search_memories(request: SemanticSearchRequest, user_id: str = Depends(get_user_id)) -> dict:
+    from embeddings import semantic_search
     client = get_client(user_id)
-    sync = create_obsidian_sync(request.vault_path, client, SyncDirection.BIDIRECTIONAL)
-    result = sync.sync_bidirectional()
-    return {
-        "direction_a": result["obsidian_to_supabase"].direction.value,
-        "direction_b": result["supabase_to_obsidian"].direction.value,
-        "status": result["obsidian_to_supabase"].status.value,
-    }
+    results = semantic_search(client, request.query, limit=request.limit, model=request.model)
+    return {"query": request.query, "results": results, "count": len(results)}
+
+
+@app.post("/search/hybrid")
+async def hybrid_search_memories(request: SemanticSearchRequest, user_id: str = Depends(get_user_id)) -> dict:
+    from embeddings import hybrid_search
+    client = get_client(user_id)
+    results = hybrid_search(client, request.query, limit=request.limit, model=request.model)
+    return {"query": request.query, "results": results, "count": len(results)}
+
+
+# --- Embeddings ---
+
+@app.post("/embed")
+async def embed_memory(request: EmbedMemoryRequest, background_tasks: BackgroundTasks, user_id: str = Depends(get_user_id)) -> dict:
+    client = get_client(user_id)
+    memory = client.get_memory(request.memory_id)
+    if not memory:
+        raise HTTPException(status_code=404, detail="Memory not found")
+
+    def run_embed():
+        from embeddings import embed_memory_chunks
+        c = get_client(user_id)
+        count = embed_memory_chunks(
+            memory_client=c,
+            memory_id=request.memory_id,
+            title=memory["title"],
+            content=memory["content"],
+            model=request.model,
+            max_tokens=request.max_chunk_tokens,
+            overlap=request.chunk_overlap,
+            force=request.force,
+        )
+        logger.info("Embedded %d chunks for memory %s", count, request.memory_id)
+
+    background_tasks.add_task(run_embed)
+    return {"status": "queued", "memory_id": request.memory_id, "model": request.model}
+
+
+# --- Derived Memories ---
+
+@app.post("/derived-memories")
+async def create_derived_memory(request: DerivedMemoryCreateRequest, user_id: str = Depends(get_user_id)) -> dict:
+    client = get_client(user_id)
+    return client.create_derived_memory(
+        parent_memory_id=request.parent_memory_id,
+        kind=request.kind,
+        content=request.content,
+        title=request.title,
+        model_name=request.model_name,
+        agent_name=request.agent_name,
+        metadata=request.metadata,
+    )
+
+
+@app.get("/derived-memories")
+async def get_derived_memories(
+    parent_memory_id: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 50,
+    user_id: str = Depends(get_user_id),
+) -> List[dict]:
+    client = get_client(user_id)
+    return client.get_derived_memories(parent_memory_id=parent_memory_id, kind=kind, limit=limit)
+
+
+# --- Sync ---
+
+@app.post("/sync/obsidian")
+async def sync_obsidian(request: ObsidianSyncRequest, background_tasks: BackgroundTasks, user_id: str = Depends(get_user_id)) -> dict:
+    def run_sync():
+        from obsidian_sync import create_obsidian_sync, SyncDirection
+        client = get_client(user_id)
+        sync = create_obsidian_sync(request.vault_path, client, SyncDirection.BIDIRECTIONAL)
+        result = sync.sync_bidirectional(force=request.force)
+        logger.info("Obsidian sync complete: %s", result)
+
+    background_tasks.add_task(run_sync)
+    return {"status": "queued", "vault_path": request.vault_path}
 
 
 @app.post("/sync/notion")
-async def sync_notion(request: NotionSyncRequest, user_id: str = Depends(get_user_id)) -> dict:
-    from notion_sync import create_notion_sync, SyncDirection
-    from notion_client import Client as NotionClient
+async def sync_notion(request: NotionSyncRequest, background_tasks: BackgroundTasks, user_id: str = Depends(get_user_id)) -> dict:
+    def run_sync():
+        from notion_sync import create_notion_sync, SyncDirection
+        from notion_client import Client as NotionClient
+        notion = NotionClient(auth=request.notion_token)
+        notion.database_id = request.database_id
+        client = get_client(user_id)
+        sync = create_notion_sync(notion, client, SyncDirection.BIDIRECTIONAL)
+        result = sync.sync_bidirectional(force=request.force)
+        logger.info("Notion sync complete: %s", result)
 
-    notion = NotionClient(auth=request.notion_token)
-    notion.database_id = request.database_id
+    background_tasks.add_task(run_sync)
+    return {"status": "queued", "database_id": request.database_id}
 
+
+# --- Conflicts ---
+
+@app.get("/conflicts")
+async def get_conflicts(status: Optional[str] = None, user_id: str = Depends(get_user_id)) -> List[dict]:
     client = get_client(user_id)
-    sync = create_notion_sync(notion, client, SyncDirection.BIDIRECTIONAL)
-    result = sync.sync_bidirectional()
+    return client.get_conflicts(status=status)
+
+
+@app.get("/conflicts/{conflict_id}")
+async def get_conflict(conflict_id: str, user_id: str = Depends(get_user_id)) -> dict:
+    supabase = get_supabase_client()
+    try:
+        result = supabase.table("sync_conflicts").select("*").eq("id", conflict_id).eq("user_id", user_id).execute()
+        if not result.data:
+            raise HTTPException(status_code=404, detail="Conflict not found")
+        return result.data[0]
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Failed to get conflict: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/conflicts/{conflict_id}/resolve")
+async def resolve_conflict(
+    conflict_id: str, request: ConflictResolveRequest, user_id: str = Depends(get_user_id)
+) -> dict:
+    client = get_client(user_id)
+    result = client.resolve_conflict(conflict_id, strategy=request.strategy, resolved_content=request.resolved_content)
+    if not result:
+        raise HTTPException(status_code=404, detail="Conflict not found")
+    return result
+
+
+# --- Agent Tasks ---
+
+@app.post("/tasks")
+async def create_task(request: TaskCreateRequest, user_id: str = Depends(get_user_id)) -> dict:
+    client = get_client(user_id)
+    return client.create_task(
+        agent_name=request.agent_name,
+        task_type=request.task_type,
+        input_data=request.input_data,
+        priority=request.priority,
+    )
+
+
+@app.get("/tasks")
+async def get_tasks(
+    agent_name: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 50,
+    user_id: str = Depends(get_user_id),
+) -> List[dict]:
+    client = get_client(user_id)
+    return client.get_tasks(agent_name=agent_name, status=status, limit=limit)
+
+
+@app.post("/tasks/claim")
+async def claim_task(request: TaskClaimRequest, user_id: str = Depends(get_user_id)) -> dict:
+    client = get_client(user_id)
+    task = client.claim_task(agent_name=request.agent_name, task_type=request.task_type)
+    if not task:
+        raise HTTPException(status_code=404, detail="No pending tasks available")
     return {
-        "direction_a": result["notion_to_supabase"].direction.value,
-        "direction_b": result["supabase_to_notion"].direction.value,
-        "status": result["notion_to_supabase"].status.value,
+        "task_id": task.task_id,
+        "agent_name": task.agent_name,
+        "task_type": task.task_type,
+        "input_data": task.input_data,
     }
 
+
+@app.post("/tasks/{task_id}/complete")
+async def complete_task(
+    task_id: str, request: TaskCompleteRequest, user_id: str = Depends(get_user_id)
+) -> dict:
+    client = get_client(user_id)
+    success = client.complete_task(task_id, output=request.output, error=request.error)
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to complete task")
+    return {"status": "completed", "task_id": task_id}
+
+
+# --- Events ---
+
+@app.get("/events")
+async def get_events(
+    memory_id: Optional[str] = None,
+    limit: int = 50,
+    user_id: str = Depends(get_user_id),
+) -> List[dict]:
+    client = get_client(user_id)
+    return client.get_events(memory_id=memory_id, limit=limit)
+
+
+# --- Stats & Health ---
 
 @app.get("/stats")
 async def get_stats(user_id: str = Depends(get_user_id)) -> dict:
@@ -241,15 +482,41 @@ async def get_stats(user_id: str = Depends(get_user_id)) -> dict:
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "healthy", "version": "1.0.0"}
+    """Basic liveness check. For detailed health use /health/detailed."""
+    return {"status": "healthy", "version": "2.0.0"}
+
+
+@app.get("/health/detailed")
+async def health_detailed() -> dict:
+    """Readiness check that verifies Supabase connectivity."""
+    try:
+        supabase = get_supabase_client()
+        supabase.table("profiles").select("id").limit(1).execute()
+        return {"status": "healthy", "version": "2.0.0", "database": "connected"}
+    except Exception as e:
+        logger.error("Health check failed: %s", e)
+        return {"status": "unhealthy", "version": "2.0.0", "database": "disconnected", "error": str(e)}
 
 
 @app.get("/")
 async def root() -> dict:
-    return {"name": "Memory Bridge API", "version": "1.0.0", "docs": "/docs"}
+    return {
+        "name": "Memory Bridge API",
+        "version": "2.0.0",
+        "docs": "/docs",
+        "endpoints": [
+            "/auth/login", "/auth/signup",
+            "/memories", "/search", "/search/semantic", "/search/hybrid",
+            "/embed", "/derived-memories",
+            "/sync/obsidian", "/sync/notion",
+            "/conflicts", "/tasks", "/events",
+            "/stats", "/health",
+        ],
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
-
-    uvicorn.run(app, host="0.0.0.0", port=8003)
+    import os
+    port = int(os.getenv("PORT", "8003"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
