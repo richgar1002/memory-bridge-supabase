@@ -60,8 +60,19 @@ class MemoryClient:
         self.supabase = create_client(supabase_url, supabase_key)
         self.user_id = user_id
         self.config = config or ClientConfig()
+        self._user_token = None
 
         logger.info("Memory client initialized for user: %s", user_id)
+
+    def set_user_token(self, url: str, token: str) -> None:
+        """Set the user's JWT for authenticated requests.
+
+        When a token is set, it is used to authenticate Supabase requests so that
+        RLS policies enforce user isolation. Without a token, the service-role key
+        is used and RLS is bypassed.
+        """
+        self._user_token = token
+        self.supabase = create_client(url, token)
 
     def _retry_with_backoff(self, func, *args, **kwargs) -> Any:
         last_error = None
@@ -940,5 +951,15 @@ def create_memory_client(
     supabase_key: str,
     user_id: str = None,
     config: ClientConfig = None,
+    user_token: str = None,
 ) -> MemoryClient:
-    return MemoryClient(supabase_url, supabase_key, user_id, config)
+    """Create a MemoryClient, optionally authenticated as a specific user via their JWT.
+
+    When user_token is provided, the client's Supabase connection is authenticated
+    with that token so that RLS policies enforce user isolation. When omitted, the
+    client uses supabase_key directly (service-role, bypassing RLS).
+    """
+    client = MemoryClient(supabase_url, supabase_key, user_id, config)
+    if user_token:
+        client.set_user_token(user_token)
+    return client
