@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import frontmatter
 
@@ -326,6 +326,16 @@ class ObsidianSync:
         notes = self.get_all_notes()
         logger.info("Found %s notes in vault", len(notes))
 
+        # Index current vault notes by external_id for fast lookup
+        current_vault_ids: Set[str] = {note["id"] for note in notes}
+
+        # Fetch stored sync links to detect deletions
+        try:
+            stored_links = self.client.get_all_sync_links(provider="obsidian")
+        except Exception as e:
+            logger.warning("Could not fetch sync links for deletion detection: %s", e)
+            stored_links = []
+
         for note in notes:
             note_id = note["id"]
             note_hash = note["content_hash"]
@@ -344,8 +354,8 @@ class ObsidianSync:
                         content=note["content"],
                         tags=note["metadata"].get("tags", []),
                         metadata=self._normalize_metadata(note["metadata"]),
-                        external_path=note["id"],          # fixed
-                        remote_updated_at=note["modified"], # fixed
+                        external_path=note["id"],
+                        remote_updated_at=note["modified"],
                     )
 
                 result = self._retry_with_backoff(upsert_mem)
@@ -406,6 +416,30 @@ class ObsidianSync:
                 logger.error("Error syncing %s: %s", note.get("title", "unknown"), e)
                 stats["errors"].append(f"Sync error: {note.get('title', 'unknown')} - {e}")
                 stats["failed"] += 1
+
+        # Detect deleted notes: sync links whose external_id is no longer in the vault
+        for link in stored_links:
+            ext_id = link.get("external_id", "")
+            if ext_id and ext_id not in current_vault_ids:
+                memory_id = link.get("memory_id")
+                sync_link_id = link.get("id")
+                try:
+                    if memory_id:
+                        self.client.delete_memory(memory_id, soft=True)
+                        logger.info("Soft-deleted memory %s for vanished Obsidian note %s", memory_id, ext_id)
+                    if sync_link_id:
+                        self.client.update_sync_link(sync_link_id, sync_state="orphaned")
+                    self._safe_log_event(
+                        memory_id=memory_id or "unknown",
+                        sync_link_id=sync_link_id,
+                        event_type="obsidian_note_deleted",
+                        actor_type="adapter",
+                        payload={"provider": "obsidian", "external_id": ext_id},
+                    )
+                    stats["deleted"] += 1
+                except Exception as e:
+                    logger.error("Error handling deletion of %s: %s", ext_id, e)
+                    stats["errors"].append(f"Deletion error for {ext_id} - {e}")
 
         duration = time.time() - start_time
         synced_total = stats["created"] + stats["updated"]
