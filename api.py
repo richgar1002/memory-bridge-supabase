@@ -254,7 +254,11 @@ class NotionSyncRequest(BaseModel):
 
 @app.post("/auth/login")
 async def login(request: LoginRequest) -> dict:
-    supabase = get_supabase_admin()
+    try:
+        supabase = get_supabase_admin()
+    except Exception as e:
+        logger.error("Login error (config): %s", e)
+        raise HTTPException(status_code=503, detail="Service not configured")
     try:
         response = supabase.auth.sign_in_with_password(
             {"email": request.email, "password": request.password}
@@ -271,7 +275,11 @@ async def login(request: LoginRequest) -> dict:
 
 @app.post("/auth/signup")
 async def signup(request: SignupRequest) -> dict:
-    supabase = get_supabase_admin()
+    try:
+        supabase = get_supabase_admin()
+    except Exception as e:
+        logger.error("Signup error (config): %s", e)
+        raise HTTPException(status_code=503, detail="Service not configured")
     try:
         response = supabase.auth.sign_up({"email": request.email, "password": request.password})
         return {
