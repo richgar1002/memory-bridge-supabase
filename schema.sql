@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS public.sync_conflicts (
 -- Derived memories for agent-generated content
 CREATE TABLE IF NOT EXISTS public.derived_memories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     parent_memory_id UUID REFERENCES public.memories(id) ON DELETE CASCADE,
     kind TEXT NOT NULL CHECK (kind IN ('summary', 'insight', 'task', 'entity', 'reflection', 'extraction')),
     title TEXT,
@@ -148,14 +148,36 @@ CREATE TABLE IF NOT EXISTS public.derived_memories (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Agent task queue
+CREATE TABLE IF NOT EXISTS public.agent_tasks (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    agent_name TEXT NOT NULL,
+    task_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'running', 'complete', 'failed', 'cancelled')),
+    priority INTEGER NOT NULL DEFAULT 0,
+    input JSONB NOT NULL DEFAULT '{}'::JSONB,
+    output JSONB,
+    error TEXT,
+    max_retries INTEGER NOT NULL DEFAULT 3,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_collections_user_id ON public.collections(user_id);
 CREATE INDEX IF NOT EXISTS idx_memories_user_created ON public.memories(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memories_user_updated ON public.memories(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_memories_collection_id ON public.memories(collection_id);
+CREATE INDEX IF NOT EXISTS idx_memories_status ON public.memories(user_id, status) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_memories_tags ON public.memories USING GIN(tags);
 CREATE INDEX IF NOT EXISTS idx_memories_metadata ON public.memories USING GIN(metadata);
 CREATE INDEX IF NOT EXISTS idx_memories_searchable ON public.memories USING GIN(searchable);
+CREATE INDEX IF NOT EXISTS idx_memories_content_hash ON public.memories(user_id, content_hash) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_agent_status ON public.agent_tasks(user_id, agent_name, status);
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_memory ON public.memory_embeddings(memory_id);
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_user_memory ON public.memory_embeddings(user_id, memory_id);
 CREATE INDEX IF NOT EXISTS idx_memory_embeddings_vector
@@ -165,8 +187,14 @@ CREATE INDEX IF NOT EXISTS idx_memory_embeddings_vector
 CREATE INDEX IF NOT EXISTS idx_sync_links_memory ON public.sync_links(memory_id);
 CREATE INDEX IF NOT EXISTS idx_sync_links_provider_external ON public.sync_links(user_id, provider, external_id);
 CREATE INDEX IF NOT EXISTS idx_memory_events_memory ON public.memory_events(memory_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_memory_events_user ON public.memory_events(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_memory ON public.sync_conflicts(memory_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON public.sync_conflicts(user_id, resolution_status);
 CREATE INDEX IF NOT EXISTS idx_derived_memories_parent ON public.derived_memories(parent_memory_id);
+CREATE INDEX IF NOT EXISTS idx_derived_memories_kind ON public.derived_memories(user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON public.agent_tasks(user_id, status, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_agent ON public.agent_tasks(user_id, agent_name, status);
+CREATE INDEX IF NOT EXISTS idx_agent_tasks_created ON public.agent_tasks(user_id, created_at DESC);
 
 -- Trigger helpers
 CREATE OR REPLACE FUNCTION public.set_updated_at()
@@ -223,6 +251,26 @@ CREATE TRIGGER trg_memories_searchable
     BEFORE INSERT OR UPDATE ON public.memories
     FOR EACH ROW
     EXECUTE FUNCTION public.update_memories_searchable();
+
+-- Auto-soft-delete: null out content on soft delete
+CREATE OR REPLACE FUNCTION public.soft_delete_memory()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL THEN
+        NEW.status := 'deleted';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_memories_soft_delete ON public.memories;
+CREATE TRIGGER trg_memories_soft_delete
+    BEFORE UPDATE ON public.memories
+    FOR EACH ROW
+    WHEN (NEW.deleted_at IS NOT NULL AND OLD.deleted_at IS NULL)
+    EXECUTE FUNCTION public.soft_delete_memory();
 
 -- Function to create profile on user signup
 CREATE OR REPLACE FUNCTION public.handle_new_user()
@@ -304,6 +352,54 @@ AS $$
     LIMIT p_limit;
 $$;
 
+-- Agent task claiming (atomic: select + update in one call)
+CREATE OR REPLACE FUNCTION public.claim_next_task(
+    p_user_id UUID,
+    p_agent_name TEXT,
+    p_task_type TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+    id UUID,
+    agent_name TEXT,
+    task_type TEXT,
+    input JSONB
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    claimed_id UUID;
+    claimed_agent TEXT;
+    claimed_type TEXT;
+    claimed_input JSONB;
+BEGIN
+    -- Find and lock the highest-priority pending task for this agent
+    SELECT t.id, t.agent_name, t.task_type, t.input
+    INTO claimed_id, claimed_agent, claimed_type, claimed_input
+    FROM public.agent_tasks t
+    WHERE t.user_id = p_user_id
+      AND t.status = 'pending'
+      AND t.agent_name = p_agent_name
+      AND (p_task_type IS NULL OR t.task_type = p_task_type)
+    ORDER BY t.priority DESC, t.created_at ASC
+    LIMIT 1
+    FOR UPDATE SKIP LOCKED;
+
+    IF claimed_id IS NULL THEN
+        RETURN;
+    END IF;
+
+    -- Mark as running
+    UPDATE public.agent_tasks
+    SET status = 'running',
+        started_at = NOW(),
+        retry_count = retry_count + 1
+    WHERE id = claimed_id;
+
+    -- Return claimed task
+    RETURN QUERY SELECT claimed_id, claimed_agent, claimed_type, claimed_input;
+END;
+$$;
+
 -- Backward-compatible wrappers
 CREATE OR REPLACE FUNCTION public.search_memories(
     search_query TEXT,
@@ -354,3 +450,9 @@ AS $$
     ORDER BY similarity DESC
     LIMIT match_count;
 $$;
+
+-- Realtime notifications (enables Supabase Realtime for key tables)
+ALTER PUBLICATION supabase_realtime ADD TABLE public.memories;
+ALTER PUBLICATION supabase_realtime ADD TABLE public.agent_tasks;
+ALTER PUBLICATION supabase_realtime ADD TABLE public.sync_conflicts;
+ALTER PUBLICATION supabase_realtime ADD TABLE public.memory_events;
