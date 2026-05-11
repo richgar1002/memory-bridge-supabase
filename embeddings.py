@@ -5,9 +5,12 @@ Add semantic search using Ollama embeddings
 
 import hashlib
 import re
+import logging
 from supabase import create_client
 import requests
 import os
+
+logger = logging.getLogger(__name__)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
@@ -24,7 +27,7 @@ def get_embedding(text: str, model: str = "nomic-embed-text") -> list:
         )
         return response.json().get("embedding", [])
     except Exception as e:
-        print(f"Error getting embedding: {e}")
+        logger.warning("Embedding request failed: %s", e)
         return []
 
 

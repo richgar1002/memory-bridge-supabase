@@ -194,3 +194,82 @@ class TestCreateWebhookHandler:
         assert isinstance(handler, NotionWebhookHandler)
         assert handler.memory_client is client
         assert handler.notion_client is None
+
+
+class TestNotionWebhookEndpoint:
+    """Test the /webhooks/notion endpoint in api.py."""
+
+    @pytest.fixture
+    def client(self):
+        from fastapi.testclient import TestClient
+        import os
+        # Use placeholder credentials so lifespan starts cleanly
+        os.environ["SUPABASE_URL"] = "https://placeholder.supabase.co"
+        os.environ["SUPABASE_SERVICE_KEY"] = "placeholder-key"
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)  # no secret = skip verification
+        from api import app
+        return TestClient(app)
+
+    def test_webhook_route_exists(self, client):
+        """POST /webhooks/notion returns 200 when event is valid JSON."""
+        import hashlib, hmac
+        payload = b'{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
+        resp = client.post("/webhooks/notion", content=payload)
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "received"
+
+    def test_missing_signature_rejected_when_secret_set(self, client):
+        """With NOTION_WEBHOOK_SECRET set, missing signature returns 401."""
+        import os
+        os.environ["NOTION_WEBHOOK_SECRET"] = "test-secret"
+        payload = b'{"type":"page.created"}'
+        resp = client.post("/webhooks/notion", content=payload)
+        assert resp.status_code == 401
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)
+
+    def test_invalid_signature_rejected(self, client):
+        """With secret set, wrong signature returns 401."""
+        import os, hashlib, hmac
+        os.environ["NOTION_WEBHOOK_SECRET"] = "test-secret"
+        payload = b'{"type":"page.created"}'
+        sig = "v0=" + hmac.new(b"wrong", payload, hashlib.sha256).hexdigest()
+        resp = client.post("/webhooks/notion", content=payload, headers={"X-Notion-Signature": sig})
+        assert resp.status_code == 401
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)
+
+    def test_valid_signature_accepted(self, client):
+        """With secret set, valid HMAC signature returns 200."""
+        import os, hashlib, hmac
+        os.environ["NOTION_WEBHOOK_SECRET"] = "test-secret"
+        payload = b'{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
+        digest = hmac.new(b"test-secret", payload, hashlib.sha256).hexdigest()
+        sig = f"v0={digest}"
+        resp = client.post("/webhooks/notion", content=payload, headers={"X-Notion-Signature": sig})
+        assert resp.status_code == 200
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)
+
+    def test_dispatch_creates_client_with_correct_args(self, client):
+        """Background dispatch calls create_memory_client with (url, key) — no service_role kwarg."""
+        import os, unittest.mock as mock, importlib
+
+        os.environ["SUPABASE_URL"] = "https://dispatch-test.supabase.co"
+        os.environ["SUPABASE_SERVICE_KEY"] = "dispatch-test-key"
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)
+
+        payload = b'{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
+
+        with mock.patch("client.create_memory_client") as mock_create:
+            mock_create.return_value = mock.MagicMock()
+            import api as api_module
+            importlib.reload(api_module)
+            from fastapi.testclient import TestClient
+            patched_client = TestClient(api_module.app)
+            patched_client.post("/webhooks/notion", content=payload)
+            mock_create.assert_called_once()
+            _, kwargs = mock_create.call_args
+            # Bug was: create_memory_client(..., service_role=True) which is not a valid kwarg
+            # Correct call: create_memory_client(url, key) with no extra kwargs
+            assert "service_role" not in kwargs, f"service_role should not be passed: {kwargs}"
+
+        os.environ.pop("SUPABASE_URL", None)
+        os.environ.pop("SUPABASE_SERVICE_KEY", None)

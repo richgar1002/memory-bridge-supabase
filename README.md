@@ -57,6 +57,7 @@ Copy `.env.example` to `.env` and configure:
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_KEY=your-service-role-key
 OLLAMA_URL=http://localhost:11434  # optional
+NOTION_WEBHOOK_SECRET=  # optional; leave unset to skip webhook signature verification
 ```
 
 ---
@@ -253,9 +254,20 @@ To re-queue a failed task, create a new pending task. Agents should set a `max_r
 
 **Notion deletions** are handled via webhook events and result in soft-deletion of the linked memory.
 
-## Webhook Signature Verification
+## Notion Webhooks
 
-Notion webhook signatures are verified using **HMAC-SHA256** with constant-time comparison (`hmac.compare_digest`). The expected header format is `v0=<hex_digest>` where the digest is HMAC-SHA256 of the raw request body using the configured webhook secret.
+**Endpoint:** `POST /webhooks/notion`
+
+Receives and processes Notion webhook events in the background. Signature verification is enabled by setting the `NOTION_WEBHOOK_SECRET` environment variable. When the secret is unset, incoming events are accepted without verification (suitable for local development).
+
+| Env var | Effect |
+|---------|--------|
+| `NOTION_WEBHOOK_SECRET` unset | Events accepted without signature check |
+| `NOTION_WEBHOOK_SECRET=test-secret` | HMAC-SHA256 signature required (`X-Notion-Signature: v0=<hex>`) |
+
+Signature format: `v0=<HMAC-SHA256 hexdigest>` of the raw request body, using the secret as the key.
+
+To verify the endpoint is reachable: `curl -X POST http://localhost:8765/webhooks/notion -H "Content-Type: application/json" -d '{"type":"page.created"}'`
 
 ## Database Migrations
 
@@ -265,3 +277,201 @@ New schema objects (agent_tasks table, claim_next_task RPC, ownership triggers, 
 - `003_ownership_enforcement.sql` -- DB triggers enforcing ownership consistency
 
 Run migrations in order after the existing `001_hub_upgrade.sql`.
+
+## Production Deployment
+
+### Host/target
+
+The API is a stateless Python HTTP server. Run it behind a reverse proxy (nginx, Caddy, cloud LB) that terminates TLS and forwards to the app process.
+
+Recommended process model: a supervisor (systemd, supervisord, or container orchestration) manages one or more uvicorn workers. For a single machine, keep it simple — one `uvicorn` process is fine.
+
+### Required environment variables
+
+| Variable | Required | Purpose |
+|----------|----------|---------|
+| `SUPABASE_URL` | Yes | Supabase project URL |
+| `SUPABASE_SERVICE_KEY` | Yes | Service-role key — **never expose to users or client-side** |
+| `NOTION_WEBHOOK_SECRET` | No | Set to enable HMAC-SHA256 signature verification on incoming webhooks |
+| `OLLAMA_URL` | No | Ollama endpoint for semantic search; omit to disable vector features |
+
+### Startup command
+
+```bash
+uvicorn api:app --host 127.0.0.1 --port 8000 --workers 4
+```
+
+Bind to `127.0.0.1` behind a proxy — never directly to `0.0.0.0` in production. Increase `--workers` based on CPU cores.
+
+For local/review deployments:
+```bash
+uvicorn api:app --reload --port 8003
+```
+
+### Migration order
+
+1. Run `supabase/migrations/001_hub_upgrade.sql`
+2. Run `supabase/migrations/002_queue_realtime.sql`
+3. Run `supabase/migrations/003_ownership_enforcement.sql`
+
+Apply via Supabase SQL Editor or `psql` with a service-role connection. Migrations are idempotent — safe to re-run.
+
+### Webhook configuration (Notion)
+
+1. In Notion settings, point your webhook at `https://your-api-domain.com/webhooks/notion`
+2. Set `NOTION_WEBHOOK_SECRET` to the signing secret from Notion
+3. Notion will sign requests with `v0=<HMAC-SHA256 hex>` — the API verifies using the configured secret
+
+Without `NOTION_WEBHOOK_SECRET` set, the endpoint accepts all events (dev-only, not recommended in production).
+
+### Staging verification checklist
+
+Run against the staging environment with a real Supabase instance:
+
+**Health**
+```bash
+curl https://STAGING_HOST/health
+# Expect: 200 {"status":"healthy","version":"2.0.0"}
+
+curl https://STAGING_HOST/health/detailed
+# Expect: 200 {"status":"healthy","database":"connected"}
+# When DB is down: 503 {"detail":{"status":"unhealthy","database":"disconnected"}}
+```
+
+**Auth**
+```bash
+# Login with valid credentials
+curl -X POST https://STAGING_HOST/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"test@example.com","password":"correct-password"}'
+# Expect: 200 with access_token
+
+# Login with bad credentials
+curl -X POST https://STAGING_HOST/auth/login \
+  -d '{"email":"test@example.com","password":"wrong"}'
+# Expect: 401
+
+# Signup with malformed input
+curl -X POST https://STAGING_HOST/auth/signup \
+  -d '{"email":"not-an-email"}'
+# Expect: 400
+```
+
+**CRUD (authenticated)**
+```bash
+TOKEN="your-jwt-token"
+HOST="https://STAGING_HOST"
+
+# Create memory
+curl -X POST $HOST/memories -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Test","content":"Test content"}'
+# Expect: 200 with memory object including id
+
+# List memories
+curl $HOST/memories -H "Authorization: Bearer $TOKEN"
+# Expect: 200 with array
+
+# Without token
+curl $HOST/memories
+# Expect: 401
+
+# Update memory (use real id from create step)
+MEMORY_ID="replace-with-real-id"
+curl -X PUT $HOST/memories/$MEMORY_ID -H "Authorization: Bearer $TOKEN" \
+  -d '{"title":"Updated"}'
+# Expect: 200
+
+# Delete
+curl -X DELETE $HOST/memories/$MEMORY_ID -H "Authorization: Bearer $TOKEN"
+# Expect: 200
+```
+
+**Task queue**
+```bash
+TOKEN="your-jwt-token"
+HOST="https://STAGING_HOST"
+
+# Create task
+curl -X POST $HOST/tasks -H "Authorization: Bearer $TOKEN" \
+  -d '{"agent_name":"test-agent","task_type":"analysis"}'
+# Expect: 200 with task_id
+
+# Claim task
+curl -X POST $HOST/tasks/claim -H "Authorization: Bearer $TOKEN" \
+  -d '{"agent_name":"test-agent"}'
+# Expect: 200 with task_id, or 404 if queue empty
+
+# Complete task
+TASK_ID="replace-with-real-id"
+curl -X POST $HOST/tasks/$TASK_ID/complete -H "Authorization: Bearer $TOKEN" \
+  -d '{"output":{"result":"done"}}'
+# Expect: 200
+
+# Stats
+curl $HOST/tasks/stats -H "Authorization: Bearer $TOKEN"
+# Expect: 200
+```
+
+**Conflicts**
+```bash
+TOKEN="your-jwt-token"
+HOST="https://STAGING_HOST"
+curl $HOST/conflicts -H "Authorization: Bearer $TOKEN"
+# Expect: 200 (empty or array)
+```
+
+**Search**
+```bash
+TOKEN="your-jwt-token"
+HOST="https://STAGING_HOST"
+curl -X POST $HOST/search -H "Authorization: Bearer $TOKEN" \
+  -d '{"query":"test","limit":5}'
+# Expect: 200
+```
+
+**Webhook endpoint (signature verification)**
+```bash
+HOST="https://STAGING_HOST"
+PAYLOAD='{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
+
+# Without secret configured — should return 200
+curl -X POST $HOST/webhooks/notion \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD"
+# Expect: 200 {"status":"received"}
+
+# With secret — send valid HMAC
+# Compute: v0=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "YOUR_SECRET" | cut -d' ' -f2)
+# Then:
+curl -X POST $HOST/webhooks/notion \
+  -H "Content-Type: application/json" \
+  -H "X-Notion-Signature: v0=COMPUTED_HEX" \
+  -d "$PAYLOAD"
+# Expect: 200 {"status":"received"}
+
+# With secret — bad signature
+curl -X POST $HOST/webhooks/notion \
+  -H "Content-Type: application/json" \
+  -H "X-Notion-Signature: v0=bad" \
+  -d "$PAYLOAD"
+# Expect: 401
+```
+
+### Logging
+
+All requests are logged with a `X-Request-ID` correlation ID (passed in or auto-generated). Format:
+
+```
+2026-05-11T14:30:01 INFO api [req-uuid] Login successful user_id=abc123
+2026-05-11T14:30:02 WARNING httpx [req-uuid] HTTP connection error ...
+```
+
+The `[request_id]` token lets you filter logs by a specific request. Failed background jobs (sync, embedding) are also logged with context.
+
+### Operational limits
+
+- **Sync failures**: logged but not surfaced via API — inspect Supabase `sync_conflicts` table directly
+- **Webhook failures**: logged via `logger.exception()` in `_dispatch_notion_event`
+- **Queue backlog**: visible via `GET /tasks/stats`
+- **No built-in alerting** — integrate `/health/detailed` with your monitoring system to catch `503` responses

@@ -3,9 +3,9 @@ Memory Bridge API - Production REST API
 FastAPI server with JWT auth, background tasks, agent task queue, conflict resolution.
 """
 
+import os
 import uuid
 import logging
-import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -516,6 +516,45 @@ async def sync_notion(
     return {"status": "queued", "database_id": request.database_id}
 
 
+@app.post("/webhooks/notion")
+async def notion_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    """Receive and process Notion webhook events.
+
+    Requires X-Notion-Signature header with valid HMAC-SHA256 signature.
+    Set NOTION_WEBHOOK_SECRET env var to enable verification.
+    """
+    import json
+    secret = os.getenv("NOTION_WEBHOOK_SECRET", "")
+    raw_body = await request.body()
+
+    if secret:
+        sig = request.headers.get("X-Notion-Signature", "")
+        if not sig:
+            raise HTTPException(status_code=401, detail="Missing X-Notion-Signature")
+        from webhooks import create_notion_webhook_handler
+        handler = create_notion_webhook_handler(None)
+        if not handler.verify_signature(raw_body, sig, secret):
+            raise HTTPException(status_code=401, detail="Invalid signature")
+
+    event = json.loads(raw_body.decode())
+    background_tasks.add_task(_dispatch_notion_event, event)
+    return {"status": "received"}
+
+
+def _dispatch_notion_event(event: dict):
+    """Process a Notion webhook event in the background using service-role access."""
+    from webhooks import create_notion_webhook_handler
+    try:
+        client = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        handler = create_notion_webhook_handler(client)
+        handler.handle_event(event)
+    except Exception:
+        logger.exception("Failed to process Notion webhook event")
+
+
 # --- Conflicts ---
 
 @app.get("/conflicts")
@@ -661,11 +700,18 @@ async def health() -> dict:
 
 @app.get("/health/detailed")
 async def health_detailed() -> dict:
-    """Readiness check that verifies Supabase connectivity."""
+    """Readiness check that verifies Supabase connectivity.
+
+    Returns 503 when database is unreachable so load balancers can detect
+    downstream failures and stop routing traffic here.
+    """
     try:
         supabase = get_supabase_admin()
         supabase.table("profiles").select("id").limit(1).execute()
         return {"status": "healthy", "version": "2.0.0", "database": "connected"}
     except Exception as e:
-        logger.error("Health check failed: %s", e)
-        return {"status": "unhealthy", "version": "2.0.0", "database": "disconnected", "error": str(e)}
+        logger.warning("Health check failed: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "unhealthy", "database": "disconnected"},
+        )
