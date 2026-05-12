@@ -208,8 +208,30 @@ mypy .
 
 ## Database Setup
 
-1. Run `schema.sql` in Supabase SQL Editor
-2. Run `rls_production.sql` for production security
+Choose one path based on your starting state. The migration path is the recommended default.
+
+### Path A — Fresh Supabase project (recommended)
+
+Apply the numbered migrations in order via Supabase SQL Editor:
+
+```
+1. supabase/migrations/001_hub_upgrade.sql
+2. supabase/migrations/002_queue_realtime.sql
+3. supabase/migrations/003_ownership_enforcement.sql
+```
+
+These are idempotent — safe to re-run. This path establishes the full schema incrementally and is the path referenced in the production checklist.
+
+### Path B — Standalone schema (legacy/alternative)
+
+If you are starting from a completely empty database with no prior migration history, you can apply the top-level files directly:
+
+```
+1. schema.sql          # full schema: tables, indexes, FTS, RPCs, ownership triggers
+2. rls_production.sql  # enable RLS policies on all tables
+```
+
+Do not apply both paths. Applying Path A after Path B is redundant (objects use `CREATE OR REPLACE` so it will not error, but it is unnecessary). These files coexist because the top-level schema predates the migration directory.
 
 ---
 
