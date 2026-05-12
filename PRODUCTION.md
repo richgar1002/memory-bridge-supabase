@@ -1,6 +1,6 @@
-# 🧠 Memory Bridge - Production RLS
+# Memory Bridge - Production RLS
 
-## ⚠️ Important: Enable Production Security
+## Enable Production Security
 
 Before going to production, enable Row-Level Security (RLS) to protect user data.
 
@@ -10,14 +10,14 @@ Before going to production, enable Row-Level Security (RLS) to protect user data
 
 Create a `.env` file (copy from `.env.example`) with these required variables:
 
-```bash
+```
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_KEY=your-service-role-key
 ```
 
 ### API Authentication
 
-The API now requires JWT Bearer token authentication:
+The API requires JWT Bearer token authentication:
 
 ```bash
 # Login to get token
@@ -41,7 +41,8 @@ curl https://your-api.com/memories \
 
 ## Run Production RLS
 
-Copy the contents of `rls_production.sql` and run it in Supabase SQL Editor.
+Apply RLS policies via `supabase/migrations/003_ownership_enforcement.sql`
+(or run `rls_production.sql` directly if using the older top-level file).
 
 ### What This Does
 
@@ -58,11 +59,11 @@ Copy the contents of `rls_production.sql` and run it in Supabase SQL Editor.
 
 ## Authentication Required
 
-After enabling RLS, you MUST authenticate:
+After enabling RLS, clients must authenticate to access any endpoint.
 
 ### Option 1: Sign Up
 ```python
-from client_complete import create_memory_client
+from client import create_memory_client
 
 client = create_memory_client(
     supabase_url="https://your-project.supabase.co",
@@ -82,7 +83,7 @@ user = client.supabase.auth.sign_up({
 ```python
 # Sign in
 user = client.supabase.auth.sign_in({
-    "email": "user@example.com", 
+    "email": "user@example.com",
     "password": "password123"
 })
 ```
@@ -91,10 +92,12 @@ user = client.supabase.auth.sign_in({
 
 ## API Keys
 
-| Key Type | Use | Auth Required |
-|---------|-----|----------------|
-| `anon` public | Client-side | Yes |
-| `service_role` | Server/admin | No (bypass RLS) |
+| Key Type     | Use                   | Auth Required |
+|--------------|----------------------|---------------|
+| `anon` public | Client-side requests | Yes (JWT)     |
+| `service_role` | Server/admin         | Yes (JWT via API) |
+
+**In this API, all endpoints require JWT authentication regardless of key type.** The `service_role` key is used server-side to create the admin client for token validation; it does not bypass the API's auth layer.
 
 ### For Production:
 - Use `anon` key in your app
@@ -107,16 +110,16 @@ user = client.supabase.auth.sign_in({
 
 ```
 User signs up/login
-       ↓
+       |
 auth.users table gets user
-       ↓
+       |
 Memories linked to user_id
-       ↓
+       |
 RLS policies filter:
-  "SELECT * FROM memories 
+  "SELECT * FROM memories
    WHERE user_id = auth.uid()"
-       ↓
-User only sees their data ✅
+       |
+User only sees their data
 ```
 
 ---
@@ -142,13 +145,14 @@ ALTER TABLE public.memories DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.memory_embeddings DISABLE ROW LEVEL SECURITY;
 ```
 
-⚠️ **Warning:** This allows anyone to see all data!
+**Warning:** This allows anyone to see all data!
 
 ---
 
 ## Production Checklist
 
-- [ ] Run `rls_production.sql`
+- [ ] Apply database migrations in order: 001 then 002 then 003
+- [ ] Enable RLS via migration 003 or `rls_production.sql`
 - [ ] Test authentication flow
 - [ ] Verify user isolation works
 - [ ] Use `anon` key in client
