@@ -210,7 +210,7 @@ mypy .
 
 Choose one path based on your starting state. The migration path is the recommended default.
 
-### Path A — Fresh Supabase project (recommended)
+Path A -- Fresh Supabase project (recommended)
 
 Apply the numbered migrations in order via Supabase SQL Editor:
 
@@ -220,9 +220,9 @@ Apply the numbered migrations in order via Supabase SQL Editor:
 3. supabase/migrations/003_ownership_enforcement.sql
 ```
 
-These are idempotent — safe to re-run. This path establishes the full schema incrementally and is the path referenced in the production checklist.
+These are idempotent -- safe to re-run. This path establishes the full schema incrementally and is the path referenced in the production checklist.
 
-### Path B — Standalone schema (legacy/alternative)
+Path B -- Standalone schema (legacy/alternative)
 
 If you are starting from a completely empty database with no prior migration history, you can apply the top-level files directly:
 
@@ -306,14 +306,14 @@ Run migrations in order after the existing `001_hub_upgrade.sql`.
 
 The API is a stateless Python HTTP server. Run it behind a reverse proxy (nginx, Caddy, cloud LB) that terminates TLS and forwards to the app process.
 
-Recommended process model: a supervisor (systemd, supervisord, or container orchestration) manages one or more uvicorn workers. For a single machine, keep it simple — one `uvicorn` process is fine.
+Recommended process model: a supervisor (systemd, supervisord, or container orchestration) manages one or more uvicorn workers. For a single machine, keep it simple --- one `uvicorn` process is fine.
 
 ### Required environment variables
 
 | Variable | Required | Purpose |
 |----------|----------|---------|
 | `SUPABASE_URL` | Yes | Supabase project URL |
-| `SUPABASE_SERVICE_KEY` | Yes | Service-role key — **never expose to users or client-side** |
+| `SUPABASE_SERVICE_KEY` | Yes | Service-role key --- **never expose to users or client-side** |
 | `NOTION_WEBHOOK_SECRET` | No | Set to enable HMAC-SHA256 signature verification on incoming webhooks |
 | `OLLAMA_URL` | No | Ollama endpoint for semantic search; omit to disable vector features |
 
@@ -323,7 +323,7 @@ Recommended process model: a supervisor (systemd, supervisord, or container orch
 uvicorn api:app --host 127.0.0.1 --port 8000 --workers 4
 ```
 
-Bind to `127.0.0.1` behind a proxy — never directly to `0.0.0.0` in production. Increase `--workers` based on CPU cores.
+Bind to `127.0.0.1` behind a proxy --- never directly to `0.0.0.0` in production. Increase `--workers` based on CPU cores.
 
 For local/review deployments:
 ```bash
@@ -336,13 +336,13 @@ uvicorn api:app --reload --port 8003
 2. Run `supabase/migrations/002_queue_realtime.sql`
 3. Run `supabase/migrations/003_ownership_enforcement.sql`
 
-Apply via Supabase SQL Editor or `psql` with a service-role connection. Migrations are idempotent — safe to re-run.
+Apply via Supabase SQL Editor or `psql` with a service-role connection. Migrations are idempotent --- safe to re-run.
 
 ### Webhook configuration (Notion)
 
 1. In Notion settings, point your webhook at `https://your-api-domain.com/webhooks/notion`
 2. Set `NOTION_WEBHOOK_SECRET` to the signing secret from Notion
-3. Notion will sign requests with `v0=<HMAC-SHA256 hex>` — the API verifies using the configured secret
+3. Notion will sign requests with `v0=<HMAC-SHA256 hex>` --- the API verifies using the configured secret
 
 Without `NOTION_WEBHOOK_SECRET` set, the endpoint accepts all events (dev-only, not recommended in production).
 
@@ -457,13 +457,13 @@ curl -X POST $HOST/search -H "Authorization: Bearer $TOKEN" \
 HOST="https://STAGING_HOST"
 PAYLOAD='{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
 
-# Without secret configured — should return 200
+# Without secret configured --- should return 200
 curl -X POST $HOST/webhooks/notion \
   -H "Content-Type: application/json" \
   -d "$PAYLOAD"
 # Expect: 200 {"status":"received"}
 
-# With secret — send valid HMAC
+# With secret --- send valid HMAC
 # Compute: v0=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "YOUR_SECRET" | cut -d' ' -f2)
 # Then:
 curl -X POST $HOST/webhooks/notion \
@@ -472,7 +472,7 @@ curl -X POST $HOST/webhooks/notion \
   -d "$PAYLOAD"
 # Expect: 200 {"status":"received"}
 
-# With secret — bad signature
+# With secret --- bad signature
 curl -X POST $HOST/webhooks/notion \
   -H "Content-Type: application/json" \
   -H "X-Notion-Signature: v0=bad" \
@@ -493,7 +493,7 @@ The `[request_id]` token lets you filter logs by a specific request. Failed back
 
 ### Operational limits
 
-- **Sync failures**: logged but not surfaced via API — inspect Supabase `sync_conflicts` table directly
+- **Sync failures**: logged but not surfaced via API --- inspect Supabase `sync_conflicts` table directly
 - **Webhook failures**: logged via `logger.exception()` in `_dispatch_notion_event`
 - **Queue backlog**: visible via `GET /tasks/stats`
-- **No built-in alerting** — integrate `/health/detailed` with your monitoring system to catch `503` responses
+- **No built-in alerting** --- integrate `/health/detailed` with your monitoring system to catch `503` responses
