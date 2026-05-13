@@ -9,6 +9,7 @@ import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, List
 
 from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks, Request
@@ -118,6 +119,26 @@ def create_user_client(user_id: str, user_token: str) -> MemoryClient:
     client = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, user_id)
     client.set_user_token(SUPABASE_URL, user_token)
     return client
+
+
+def validate_vault_path(vault_path: str) -> str:
+    """Resolve an Obsidian vault path and optionally constrain it to a sync root."""
+    resolved_vault = Path(vault_path).expanduser().resolve(strict=False)
+    sync_root = os.getenv("MEMORY_BRIDGE_SYNC_ROOT")
+
+    if not sync_root:
+        return str(resolved_vault)
+
+    resolved_root = Path(sync_root).expanduser().resolve(strict=False)
+    try:
+        resolved_vault.relative_to(resolved_root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="vault_path must be within MEMORY_BRIDGE_SYNC_ROOT",
+        ) from exc
+
+    return str(resolved_vault)
 
 
 async def get_current_user(
@@ -485,15 +506,17 @@ async def sync_obsidian(
     background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
+    resolved_vault_path = validate_vault_path(request.vault_path)
+
     def run_sync():
         from obsidian_sync import create_obsidian_sync, SyncDirection
         client = create_user_client(user.user_id, user.token)
-        sync = create_obsidian_sync(request.vault_path, client, SyncDirection.BIDIRECTIONAL)
+        sync = create_obsidian_sync(resolved_vault_path, client, SyncDirection.BIDIRECTIONAL)
         result = sync.sync_bidirectional(force=request.force)
         logger.info("Obsidian sync complete: %s", result)
 
     background_tasks.add_task(run_sync)
-    return {"status": "queued", "vault_path": request.vault_path}
+    return {"status": "queued", "vault_path": resolved_vault_path}
 
 
 @app.post("/sync/notion")
@@ -715,3 +738,12 @@ async def health_detailed() -> dict:
             status_code=503,
             detail={"status": "unhealthy", "database": "disconnected"},
         )
+
+
+def main() -> None:
+    """Entrypoint for the memory-bridge-api console script."""
+    import uvicorn
+
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "8003"))
+    uvicorn.run("api:app", host=host, port=port)

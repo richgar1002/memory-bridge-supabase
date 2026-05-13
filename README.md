@@ -1,4 +1,4 @@
-# Memory Bridge - Beta Edition
+# Memory Bridge - Alpha Edition
 
 **Multi-user memory system with bi-directional sync, agent task queue, and Supabase storage.**
 
@@ -45,6 +45,9 @@ pip install -e .
 
 # Or for development
 pip install -e ".[dev]"
+
+# Add Notion sync support when needed
+pip install -e ".[notion]"
 ```
 
 ---
@@ -58,6 +61,7 @@ SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_SERVICE_KEY=your-service-role-key
 OLLAMA_URL=http://localhost:11434  # optional
 NOTION_WEBHOOK_SECRET=  # optional; leave unset to skip webhook signature verification
+MEMORY_BRIDGE_SYNC_ROOT=/absolute/path/allowed-for-obsidian-sync  # optional but recommended for API deployments
 ```
 
 ---
@@ -131,6 +135,17 @@ print(f"Status: {result.status}")
 print(f"Synced: {result.synced}")
 ```
 
+When you call `POST /sync/obsidian`, the API queues the sync job and responds with:
+
+```json
+{
+  "status": "queued",
+  "vault_path": "/absolute/path/to/vault"
+}
+```
+
+If `MEMORY_BRIDGE_SYNC_ROOT` is set, `vault_path` must resolve inside that directory or the API returns `400`.
+
 ### Notion Sync
 
 ```python
@@ -193,6 +208,9 @@ memory-bridge-supabase/
 ```bash
 # Install dev dependencies
 pip install -e ".[dev]"
+
+# Install the optional Notion adapter
+pip install -e ".[notion]"
 
 # Run tests
 python -m pytest
