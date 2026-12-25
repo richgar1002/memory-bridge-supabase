@@ -3,13 +3,17 @@ Memory Bridge API - Production REST API
 FastAPI server with JWT auth, background tasks, agent task queue, conflict resolution.
 """
 
+import hashlib
 import os
+import time
 import uuid
 import logging
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Optional, List
 
 from fastapi import FastAPI, HTTPException, Depends, Header, BackgroundTasks, Request
@@ -28,6 +32,44 @@ _request_id_var: ContextVar[str] = ContextVar("request_id", default="no-request-
 def get_request_id() -> str:
     """Return the current request's correlation ID."""
     return _request_id_var.get()
+
+
+# ---------------------------------------------------------------------------
+# Per-user sliding-window rate limiter (in-memory; single-process only).
+# For multi-worker deployments, back this with Redis via the same interface.
+# ---------------------------------------------------------------------------
+_rate_buckets: dict = defaultdict(list)
+_rate_lock = Lock()
+
+
+def _check_rate_limit(key: str, limit: int, window: int = 60) -> bool:
+    now = time.time()
+    with _rate_lock:
+        ts = _rate_buckets[key]
+        ts[:] = [t for t in ts if now - t < window]
+        if len(ts) >= limit:
+            return False
+        ts.append(now)
+        return True
+
+
+def _rate_limiter(env_var: str, default: int, prefix: str):
+    """Factory returning a FastAPI dependency that enforces a per-user rate limit.
+
+    Limit and window are read from env_var on every request so they can be
+    changed without a redeploy (takes effect on next request).
+    """
+    def dep(request: Request) -> None:
+        limit = int(os.getenv(env_var, str(default)))
+        auth = request.headers.get("authorization", "")
+        bucket = hashlib.sha256(auth.encode()).hexdigest()[:16] if auth else "anon"
+        if not _check_rate_limit(f"{prefix}:{bucket}", limit):
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": "60"},
+            )
+    return dep
 
 
 def _configure_logging() -> None:
@@ -63,6 +105,7 @@ def _configure_logging() -> None:
 
 SUPABASE_URL = None
 SUPABASE_SERVICE_KEY = None
+_admin_client = None
 
 
 @dataclass
@@ -73,13 +116,30 @@ class AuthenticatedUser:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global SUPABASE_URL, SUPABASE_SERVICE_KEY
+    global SUPABASE_URL, SUPABASE_SERVICE_KEY, _admin_client
     import os
     _configure_logging()
     SUPABASE_URL = os.getenv("SUPABASE_URL")
     SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_KEY")
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
         raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_KEY must be set")
+    _admin_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    stale_minutes = int(os.getenv("TASK_STALE_MINUTES", "30"))
+    sweep = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    reaped = sweep.reap_stale_tasks(stale_minutes)
+    if reaped:
+        logger.info("Startup: reaped %d stale running tasks (>%dm old)", reaped, stale_minutes)
+    from embeddings import get_default_embed_model, get_expected_embedding_dimension
+    _active_model = get_default_embed_model()
+    _expected_dim = get_expected_embedding_dimension(_active_model)
+    if _expected_dim:
+        _stored_dim = sweep.get_stored_embedding_dimension()
+        if _stored_dim and _stored_dim != _expected_dim:
+            logger.warning(
+                "Embedding dimension mismatch: stored=%d, model '%s' expects %d. "
+                "Run POST /embed/batch?force=true to re-embed all memories.",
+                _stored_dim, _active_model, _expected_dim,
+            )
     yield
 
 
@@ -106,7 +166,7 @@ def get_supabase_admin() -> Client:
     This client bypasses RLS and must only be used for operations that require
     service-level privileges, never for user-scoped data access.
     """
-    return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    return _admin_client
 
 
 def create_user_client(user_id: str, user_token: str) -> MemoryClient:
@@ -206,16 +266,24 @@ class SearchRequest(BaseModel):
 
 class SemanticSearchRequest(BaseModel):
     query: str
-    model: Optional[str] = "nomic-embed-text"
+    model: Optional[str] = None
     limit: int = 5
 
 
 class EmbedMemoryRequest(BaseModel):
     memory_id: str
-    model: Optional[str] = "nomic-embed-text"
+    model: Optional[str] = None
     max_chunk_tokens: Optional[int] = 256
     chunk_overlap: Optional[int] = 32
     force: bool = False
+
+
+class EmbedBatchRequest(BaseModel):
+    memory_ids: Optional[List[str]] = None
+    model: Optional[str] = None
+    force: bool = False
+    max_chunk_tokens: int = 256
+    chunk_overlap: int = 32
 
 
 class DerivedMemoryCreateRequest(BaseModel):
@@ -236,6 +304,16 @@ class LoginRequest(BaseModel):
 class SignupRequest(BaseModel):
     email: str
     password: str
+
+
+class RefreshRequest(BaseModel):
+    refresh_token: str
+
+
+class ImportRequest(BaseModel):
+    memories: List[dict] = []
+    collections: List[dict] = []
+    force: bool = False
 
 
 class TaskCreateRequest(BaseModel):
@@ -309,7 +387,26 @@ async def signup(request: SignupRequest) -> dict:
         }
     except Exception as e:
         logger.error("Signup error: %s", e)
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail="Signup failed")
+
+
+@app.post("/auth/refresh")
+async def refresh_token(request: RefreshRequest) -> dict:
+    try:
+        supabase = get_supabase_admin()
+    except Exception as e:
+        logger.error("Refresh error (config): %s", e)
+        raise HTTPException(status_code=503, detail="Service not configured")
+    try:
+        response = supabase.auth.refresh_session(request.refresh_token)
+        return {
+            "access_token": response.session.access_token,
+            "refresh_token": response.session.refresh_token,
+            "user_id": response.user.id,
+        }
+    except Exception as e:
+        logger.error("Token refresh error: %s", e)
+        raise HTTPException(status_code=401, detail="Token refresh failed")
 
 
 # --- Collections ---
@@ -358,11 +455,12 @@ async def create_memory(
 async def get_memories(
     collection_id: Optional[str] = None,
     limit: int = 50,
+    offset: int = 0,
     status: Optional[str] = None,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[dict]:
     client = create_user_client(user.user_id, user.token)
-    return client.get_memories(collection_id=collection_id, limit=limit, status=status)
+    return client.get_memories(collection_id=collection_id, limit=limit, offset=offset, status=status)
 
 
 @app.get("/memories/{memory_id}")
@@ -397,8 +495,14 @@ async def update_memory(
 async def delete_memory(
     memory_id: str,
     soft: bool = True,
+    confirm: bool = False,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
+    if not soft and not confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Hard delete requires confirm=true query parameter",
+        )
     client = create_user_client(user.user_id, user.token)
     client.delete_memory(memory_id, soft=soft)
     return {"status": "deleted", "soft": soft}
@@ -417,21 +521,27 @@ async def search_memories(
 
 @app.post("/search/semantic")
 async def semantic_search_memories(
-    request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)
+    request: SemanticSearchRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_SEARCH", 30, "search")),
 ) -> dict:
-    from embeddings import semantic_search
+    from embeddings import semantic_search, get_default_embed_model
+    model = request.model or get_default_embed_model()
     client = create_user_client(user.user_id, user.token)
-    results = semantic_search(client, request.query, limit=request.limit, model=request.model)
+    results = await semantic_search(client, request.query, limit=request.limit, model=model)
     return {"query": request.query, "results": results, "count": len(results)}
 
 
 @app.post("/search/hybrid")
 async def hybrid_search_memories(
-    request: SemanticSearchRequest, user: AuthenticatedUser = Depends(get_current_user)
+    request: SemanticSearchRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_SEARCH", 30, "search")),
 ) -> dict:
-    from embeddings import hybrid_search
+    from embeddings import hybrid_search, get_default_embed_model
+    model = request.model or get_default_embed_model()
     client = create_user_client(user.user_id, user.token)
-    results = hybrid_search(client, request.query, limit=request.limit, model=request.model)
+    results = await hybrid_search(client, request.query, limit=request.limit, model=model)
     return {"query": request.query, "results": results, "count": len(results)}
 
 
@@ -442,21 +552,24 @@ async def embed_memory(
     request: EmbedMemoryRequest,
     background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_EMBED", 10, "embed")),
 ) -> dict:
+    from embeddings import get_default_embed_model
+    model = request.model or get_default_embed_model()
     client = create_user_client(user.user_id, user.token)
     memory = client.get_memory(request.memory_id)
     if not memory:
         raise HTTPException(status_code=404, detail="Memory not found")
 
-    def run_embed():
+    async def run_embed():
         from embeddings import embed_memory_chunks
         c = create_user_client(user.user_id, user.token)
-        count = embed_memory_chunks(
+        count = await embed_memory_chunks(
             memory_client=c,
             memory_id=request.memory_id,
             title=memory["title"],
             content=memory["content"],
-            model=request.model,
+            model=model,
             max_tokens=request.max_chunk_tokens,
             overlap=request.chunk_overlap,
             force=request.force,
@@ -464,7 +577,82 @@ async def embed_memory(
         logger.info("Embedded %d chunks for memory %s", count, request.memory_id)
 
     background_tasks.add_task(run_embed)
-    return {"status": "queued", "memory_id": request.memory_id, "model": request.model}
+    return {"status": "queued", "memory_id": request.memory_id, "model": model}
+
+
+@app.post("/embed/batch")
+async def embed_batch(
+    request: EmbedBatchRequest,
+    background_tasks: BackgroundTasks,
+    user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_EMBED_BATCH", 2, "embed_batch")),
+) -> dict:
+    from embeddings import get_default_embed_model
+    model = request.model or get_default_embed_model()
+    client = create_user_client(user.user_id, user.token)
+    task = client.create_task(
+        agent_name="bridge",
+        task_type="embed_batch",
+        input_data={"model": model, "force": request.force, "memory_ids": request.memory_ids},
+    )
+    task_id = task["id"]
+
+    async def run_batch():
+        from embeddings import embed_memory_chunks
+        c = create_user_client(user.user_id, user.token)
+        embedded = 0
+        skipped = 0
+        failed = 0
+        try:
+            if request.memory_ids:
+                memories = [c.get_memory(mid) for mid in request.memory_ids]
+                memories = [m for m in memories if m]
+            else:
+                memories = []
+                page_size = 100
+                offset = 0
+                while True:
+                    page = c.get_memories(limit=page_size, offset=offset, status="active")
+                    if not page:
+                        break
+                    memories.extend(page)
+                    if len(page) < page_size:
+                        break
+                    offset += page_size
+
+            for memory in memories:
+                try:
+                    count = await embed_memory_chunks(
+                        memory_client=c,
+                        memory_id=memory["id"],
+                        title=memory.get("title", ""),
+                        content=memory.get("content", ""),
+                        model=model,
+                        max_tokens=request.max_chunk_tokens,
+                        overlap=request.chunk_overlap,
+                        force=request.force,
+                    )
+                    if count > 0:
+                        embedded += 1
+                    else:
+                        skipped += 1
+                except Exception as e:
+                    logger.error("Failed to embed memory %s: %s", memory.get("id"), e)
+                    failed += 1
+
+            c.complete_task(task_id, output={
+                "embedded": embedded,
+                "skipped": skipped,
+                "failed": failed,
+                "total": len(memories),
+            })
+            logger.info("Batch embed done: %d embedded, %d skipped, %d failed", embedded, skipped, failed)
+        except Exception as e:
+            c.complete_task(task_id, error=str(e))
+            logger.error("Batch embed failed: %s", e, exc_info=True)
+
+    background_tasks.add_task(run_batch)
+    return {"status": "queued", "task_id": task_id, "model": model}
 
 
 # --- Derived Memories ---
@@ -490,11 +678,12 @@ async def get_derived_memories(
     parent_memory_id: Optional[str] = None,
     kind: Optional[str] = None,
     limit: int = 50,
+    offset: int = 0,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[dict]:
     client = create_user_client(user.user_id, user.token)
     return client.get_derived_memories(
-        parent_memory_id=parent_memory_id, kind=kind, limit=limit
+        parent_memory_id=parent_memory_id, kind=kind, limit=limit, offset=offset
     )
 
 
@@ -505,18 +694,32 @@ async def sync_obsidian(
     request: ObsidianSyncRequest,
     background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_SYNC", 5, "sync")),
 ) -> dict:
     resolved_vault_path = validate_vault_path(request.vault_path)
+    client = create_user_client(user.user_id, user.token)
+    task = client.create_task(
+        agent_name="bridge",
+        task_type="sync_obsidian",
+        input_data={"vault_path": resolved_vault_path, "force": request.force},
+    )
+    task_id = task["id"]
 
     def run_sync():
         from obsidian_sync import create_obsidian_sync, SyncDirection
-        client = create_user_client(user.user_id, user.token)
-        sync = create_obsidian_sync(resolved_vault_path, client, SyncDirection.BIDIRECTIONAL)
-        result = sync.sync_bidirectional(force=request.force)
-        logger.info("Obsidian sync complete: %s", result)
+        c = create_user_client(user.user_id, user.token)
+        try:
+            sync = create_obsidian_sync(resolved_vault_path, c, SyncDirection.BIDIRECTIONAL)
+            result = sync.sync_bidirectional(force=request.force)
+            output = result if isinstance(result, dict) else {"result": str(result)}
+            c.complete_task(task_id, output=output)
+            logger.info("Obsidian sync complete: %s", result)
+        except Exception as e:
+            c.complete_task(task_id, error=str(e))
+            logger.error("Obsidian sync failed: %s", e, exc_info=True)
 
     background_tasks.add_task(run_sync)
-    return {"status": "queued", "vault_path": resolved_vault_path}
+    return {"status": "queued", "vault_path": resolved_vault_path, "task_id": task_id}
 
 
 @app.post("/sync/notion")
@@ -524,19 +727,34 @@ async def sync_notion(
     request: NotionSyncRequest,
     background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(get_current_user),
+    _rl: None = Depends(_rate_limiter("RATE_LIMIT_SYNC", 5, "sync")),
 ) -> dict:
+    client = create_user_client(user.user_id, user.token)
+    task = client.create_task(
+        agent_name="bridge",
+        task_type="sync_notion",
+        input_data={"database_id": request.database_id, "force": request.force},
+    )
+    task_id = task["id"]
+
     def run_sync():
         from notion_sync import create_notion_sync, SyncDirection
         from notion_client import Client as NotionClient
         notion = NotionClient(auth=request.notion_token)
         notion.database_id = request.database_id
-        client = create_user_client(user.user_id, user.token)
-        sync = create_notion_sync(notion, client, SyncDirection.BIDIRECTIONAL)
-        result = sync.sync_bidirectional(force=request.force)
-        logger.info("Notion sync complete: %s", result)
+        c = create_user_client(user.user_id, user.token)
+        try:
+            sync = create_notion_sync(notion, c, SyncDirection.BIDIRECTIONAL)
+            result = sync.sync_bidirectional(force=request.force)
+            output = result if isinstance(result, dict) else {"result": str(result)}
+            c.complete_task(task_id, output=output)
+            logger.info("Notion sync complete: %s", result)
+        except Exception as e:
+            c.complete_task(task_id, error=str(e))
+            logger.error("Notion sync failed: %s", e, exc_info=True)
 
     background_tasks.add_task(run_sync)
-    return {"status": "queued", "database_id": request.database_id}
+    return {"status": "queued", "database_id": request.database_id, "task_id": task_id}
 
 
 @app.post("/webhooks/notion")
@@ -567,15 +785,81 @@ async def notion_webhook(
     return {"status": "received"}
 
 
+def _get_event_page_id(event: dict) -> Optional[str]:
+    entity = event.get("entity", {})
+    if entity.get("type") == "page":
+        return entity.get("id")
+    data = event.get("data", {})
+    if data.get("id"):
+        return data["id"]
+    return event.get("page", {}).get("id")
+
+
 def _dispatch_notion_event(event: dict):
     """Process a Notion webhook event in the background using service-role access."""
     from webhooks import create_notion_webhook_handler
     try:
-        client = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        page_id = _get_event_page_id(event)
+        user_id = None
+        if page_id:
+            admin = get_supabase_admin()
+            result = (
+                admin.table("sync_links")
+                .select("user_id")
+                .eq("provider", "notion")
+                .eq("external_id", page_id)
+                .limit(1)
+                .execute()
+            )
+            if result.data:
+                user_id = result.data[0]["user_id"]
+
+        if not user_id:
+            logger.warning("Cannot determine user for Notion event page_id=%s; skipping", page_id)
+            return
+
+        client = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY, user_id=user_id)
         handler = create_notion_webhook_handler(client)
         handler.handle_event(event)
     except Exception:
         logger.exception("Failed to process Notion webhook event")
+
+
+async def _llm_resolve_conflict(conflict: dict) -> str:
+    """Call Claude to merge two conflicting memory versions into one."""
+    try:
+        import anthropic
+    except ImportError:
+        raise RuntimeError("anthropic package not installed; run: pip install 'memory-bridge[llm]'")
+
+    ac = anthropic.AsyncAnthropic()
+    message = await ac.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=4096,
+        system=[{
+            "type": "text",
+            "text": (
+                "You are a merge conflict resolver for a personal memory management system. "
+                "Merge two conflicting versions of a note into one coherent version that preserves "
+                "all unique, non-redundant information from both. "
+                "Return only the merged content — no preamble, explanation, or metadata."
+            ),
+            "cache_control": {"type": "ephemeral"},
+        }],
+        messages=[{
+            "role": "user",
+            "content": (
+                f"Merge these two conflicting versions:\n\n"
+                f"**Version A** (from {conflict.get('provider_a', 'unknown')}):\n"
+                f"Title: {conflict.get('title_a', '')}\n"
+                f"{conflict.get('content_a', '')}\n\n"
+                f"**Version B** (from {conflict.get('provider_b', 'unknown')}):\n"
+                f"Title: {conflict.get('title_b', '')}\n"
+                f"{conflict.get('content_b', '')}"
+            ),
+        }],
+    )
+    return message.content[0].text
 
 
 # --- Conflicts ---
@@ -606,8 +890,26 @@ async def resolve_conflict(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict:
     client = create_user_client(user.user_id, user.token)
+    conflict = client.get_conflict(conflict_id)
+    if not conflict:
+        raise HTTPException(status_code=404, detail="Conflict not found")
+
+    resolved_content = request.resolved_content
+
+    if request.strategy == "llm_suggested":
+        if not os.getenv("ANTHROPIC_API_KEY"):
+            raise HTTPException(
+                status_code=503,
+                detail="LLM resolution unavailable: ANTHROPIC_API_KEY not configured",
+            )
+        try:
+            resolved_content = await _llm_resolve_conflict(conflict)
+        except Exception as e:
+            logger.error("LLM conflict resolution failed: %s", e)
+            raise HTTPException(status_code=502, detail="LLM resolution failed")
+
     result = client.resolve_conflict(
-        conflict_id, strategy=request.strategy, resolved_content=request.resolved_content
+        conflict_id, strategy=request.strategy, resolved_content=resolved_content
     )
     if not result:
         raise HTTPException(status_code=404, detail="Conflict not found")
@@ -645,10 +947,11 @@ async def get_tasks(
     agent_name: Optional[str] = None,
     status: Optional[str] = None,
     limit: int = 50,
+    offset: int = 0,
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> List[dict]:
     client = create_user_client(user.user_id, user.token)
-    return client.get_tasks(agent_name=agent_name, status=status, limit=limit)
+    return client.get_tasks(agent_name=agent_name, status=status, limit=limit, offset=offset)
 
 
 @app.get("/tasks/stats")
@@ -713,6 +1016,89 @@ async def get_stats(user: AuthenticatedUser = Depends(get_current_user)) -> dict
     return client.get_stats()
 
 
+# --- Export / Import ---
+
+@app.get("/export")
+async def export_data(user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+    from datetime import datetime, timezone
+    client = create_user_client(user.user_id, user.token)
+
+    memories: List[dict] = []
+    page_size = 100
+    offset = 0
+    while True:
+        page = client.get_memories(limit=page_size, offset=offset)
+        if not page:
+            break
+        memories.extend(page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+
+    return {
+        "version": "1.0",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "memories": memories,
+        "collections": client.get_collections(),
+    }
+
+
+@app.post("/import")
+async def import_data(
+    request: ImportRequest,
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict:
+    client = create_user_client(user.user_id, user.token)
+    created_cols = 0
+    col_id_map: dict = {}
+
+    existing_cols = {c["name"]: c["id"] for c in client.get_collections()}
+    for col in request.collections:
+        name = col.get("name", "").strip()
+        if not name:
+            continue
+        if name in existing_cols:
+            col_id_map[col.get("id", "")] = existing_cols[name]
+        else:
+            new_col = client.create_collection(name, col.get("description"))
+            existing_cols[name] = new_col["id"]
+            col_id_map[col.get("id", "")] = new_col["id"]
+            created_cols += 1
+
+    created = 0
+    skipped = 0
+    failed = 0
+    for mem in request.memories:
+        content_hash = mem.get("content_hash")
+        if content_hash and not request.force:
+            if client.get_memory_by_content_hash(content_hash):
+                skipped += 1
+                continue
+        try:
+            col_id = mem.get("collection_id")
+            if col_id:
+                col_id = col_id_map.get(col_id, col_id)
+            client.create_memory(
+                title=mem.get("title", "Untitled"),
+                content=mem.get("content", ""),
+                tags=mem.get("tags", []),
+                source=mem.get("source"),
+                collection_id=col_id,
+                metadata=mem.get("metadata"),
+            )
+            created += 1
+        except Exception as e:
+            logger.error("Import failed for memory %s: %s", mem.get("id"), e)
+            failed += 1
+
+    return {
+        "collections_created": created_cols,
+        "memories_created": created,
+        "memories_skipped": skipped,
+        "memories_failed": failed,
+    }
+
+
 # --- Health ---
 
 @app.get("/health")
@@ -731,13 +1117,31 @@ async def health_detailed() -> dict:
     try:
         supabase = get_supabase_admin()
         supabase.table("profiles").select("id").limit(1).execute()
-        return {"status": "healthy", "version": "2.0.0", "database": "connected"}
     except Exception as e:
         logger.warning("Health check failed: %s", e)
         raise HTTPException(
             status_code=503,
             detail={"status": "unhealthy", "database": "disconnected"},
         )
+    from embeddings import get_default_embed_model, get_expected_embedding_dimension
+    active_model = get_default_embed_model()
+    expected_dim = get_expected_embedding_dimension(active_model)
+    embedding_status = "ok"
+    if expected_dim:
+        admin = create_memory_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+        stored_dim = admin.get_stored_embedding_dimension()
+        if stored_dim and stored_dim != expected_dim:
+            embedding_status = (
+                f"dimension_mismatch: stored={stored_dim}, "
+                f"model '{active_model}' expects {expected_dim}"
+            )
+    return {
+        "status": "healthy",
+        "version": "2.0.0",
+        "database": "connected",
+        "embedding_model": active_model,
+        "embedding_status": embedding_status,
+    }
 
 
 def main() -> None:

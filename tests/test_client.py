@@ -62,7 +62,7 @@ class TestMemoryClient:
 
     def test_get_memories(self, client, mock_supabase):
         """Test getting memories."""
-        mock_supabase.table.return_value.select.return_value.eq.return_value.is_.return_value.order.return_value.limit.return_value.execute.return_value = MagicMock(
+        mock_supabase.table.return_value.select.return_value.eq.return_value.is_.return_value.order.return_value.range.return_value.execute.return_value = MagicMock(
             data=[
                 {"id": "mem-1", "title": "Memory 1"},
                 {"id": "mem-2", "title": "Memory 2"},
@@ -74,12 +74,12 @@ class TestMemoryClient:
     def test_get_memories_with_collection_filter(self, client, mock_supabase):
         """Test getting memories filtered by collection.
 
-        The query reassigns to a second builder after calling .eq(collection_id).
-        The mock needs .execute() on that second builder to return data.
+        The query reassigns to a second builder after calling .eq(collection_id),
+        then calls .range() instead of .limit() for pagination.
         """
         mock_table = MagicMock()
         mock_supabase.table.return_value = mock_table
-        mock_table.select.return_value.eq.return_value.is_.return_value.order.return_value.limit.return_value.eq.return_value.execute.return_value = MagicMock(
+        mock_table.select.return_value.eq.return_value.is_.return_value.order.return_value.eq.return_value.range.return_value.execute.return_value = MagicMock(
             data=[{"id": "mem-1", "title": "Memory 1"}]
         )
         result = client.get_memories(collection_id="col-1")
@@ -172,6 +172,41 @@ class TestSyncLinks:
         result = client.get_all_sync_links(provider="obsidian")
         assert len(result) == 1
         assert result[0]["provider"] == "obsidian"
+
+
+class TestReapStaleTasks:
+    """Test stale task reaping on startup."""
+
+    @pytest.fixture
+    def client(self, mock_supabase):
+        with patch("client.create_client") as mock_create:
+            mock_create.return_value = mock_supabase
+            return MemoryClient("https://test.supabase.co", "test-key")
+
+    def test_reap_returns_count_of_reaped_tasks(self, client, mock_supabase):
+        reaped = [{"id": "task-1"}, {"id": "task-2"}]
+        (mock_supabase.table.return_value
+         .update.return_value.eq.return_value.lt.return_value.execute.return_value) = MagicMock(
+            data=reaped
+        )
+        assert client.reap_stale_tasks(stale_minutes=30) == 2
+
+    def test_reap_returns_zero_when_nothing_stale(self, client, mock_supabase):
+        (mock_supabase.table.return_value
+         .update.return_value.eq.return_value.lt.return_value.execute.return_value) = MagicMock(
+            data=[]
+        )
+        assert client.reap_stale_tasks() == 0
+
+    def test_reap_returns_zero_on_error(self, client, mock_supabase):
+        mock_supabase.table.return_value.update.side_effect = Exception("DB error")
+        assert client.reap_stale_tasks() == 0
+
+    def test_reap_targets_running_status_only(self, client, mock_supabase):
+        mock_table = mock_supabase.table.return_value
+        (mock_table.update.return_value.eq.return_value.lt.return_value.execute.return_value) = MagicMock(data=[])
+        client.reap_stale_tasks(stale_minutes=15)
+        mock_table.update.return_value.eq.assert_called_once_with("status", "running")
 
 
 class TestErrorHandling:

@@ -109,8 +109,6 @@ class MemoryClient:
                 else:
                     raise
 
-        raise last_error
-
     def _uuid(self, val: Optional[str] = None) -> Optional[str]:
         if val is None:
             return None
@@ -227,7 +225,7 @@ class MemoryClient:
             logger.error("Failed to create memory: %s", e)
             raise ClientError(f"Failed to create memory: {e}") from e
 
-    def get_memories(self, collection_id: str = None, limit: int = 50, status: str = None) -> List[Dict]:
+    def get_memories(self, collection_id: str = None, limit: int = 50, offset: int = 0, status: str = None) -> List[Dict]:
         try:
             query = (
                 self.supabase.table("memories")
@@ -235,13 +233,14 @@ class MemoryClient:
                 .eq("user_id", self.user_id)
                 .is_("deleted_at", "null")
                 .order("created_at", desc=True)
-                .limit(limit)
             )
 
             if collection_id:
                 query = query.eq("collection_id", collection_id)
             if status:
                 query = query.eq("status", status)
+
+            query = query.range(offset, offset + limit - 1)
 
             def op():
                 return query.execute()
@@ -266,6 +265,42 @@ class MemoryClient:
             return mem
         except Exception as e:
             logger.error("Failed to get memory: %s", e)
+            return None
+
+    def get_stored_embedding_dimension(self) -> Optional[int]:
+        """Return vector dimension of the first stored embedding, or None if none exist."""
+        try:
+            def op():
+                return (
+                    self.supabase.table("memory_embeddings")
+                    .select("embedding")
+                    .limit(1)
+                    .execute()
+                )
+            result = self._retry_with_backoff(op)
+            if result.data and result.data[0].get("embedding"):
+                return len(result.data[0]["embedding"])
+            return None
+        except Exception as e:
+            logger.warning("Could not check embedding dimension: %s", e)
+            return None
+
+    def get_memory_by_content_hash(self, content_hash: str) -> Optional[Dict]:
+        try:
+            def op():
+                return (
+                    self.supabase.table("memories")
+                    .select("id, content_hash")
+                    .eq("user_id", self.user_id)
+                    .eq("content_hash", content_hash)
+                    .is_("deleted_at", "null")
+                    .limit(1)
+                    .execute()
+                )
+            result = self._retry_with_backoff(op)
+            return result.data[0] if result.data else None
+        except Exception as e:
+            logger.error("Failed to look up memory by content_hash: %s", e)
             return None
 
     def update_memory(
@@ -362,13 +397,13 @@ class MemoryClient:
         logger.info("Created derived memory (%s) for %s", kind, parent_memory_id)
         return result.data[0]
 
-    def get_derived_memories(self, parent_memory_id: str = None, kind: str = None, limit: int = 50) -> List[Dict]:
+    def get_derived_memories(self, parent_memory_id: str = None, kind: str = None, limit: int = 50, offset: int = 0) -> List[Dict]:
         query = self.supabase.table("derived_memories").select("*").eq("user_id", self.user_id)
         if parent_memory_id:
             query = query.eq("parent_memory_id", parent_memory_id)
         if kind:
             query = query.eq("kind", kind)
-        query = query.order("created_at", desc=True).limit(limit)
+        query = query.order("created_at", desc=True).range(offset, offset + limit - 1)
 
         def op():
             return query.execute()
@@ -451,12 +486,15 @@ class MemoryClient:
 
     def _basic_search(self, query: str, limit: int = 10) -> List[Dict]:
         try:
+            fetch_limit = min(limit * 20, 500)
+
             def op():
                 return (
                     self.supabase.table("memories")
                     .select("id, title, content, tags, updated_at")
                     .eq("user_id", self.user_id)
                     .is_("deleted_at", "null")
+                    .limit(fetch_limit)
                     .execute()
                 )
 
@@ -569,19 +607,83 @@ class MemoryClient:
             logger.error("Failed to complete task: %s", e)
             return False
 
-    def get_tasks(self, agent_name: str = None, status: str = None, limit: int = 50) -> List[Dict]:
+    def get_tasks(self, agent_name: str = None, status: str = None, limit: int = 50, offset: int = 0) -> List[Dict]:
         query = self.supabase.table("agent_tasks").select("*").eq("user_id", self.user_id)
         if agent_name:
             query = query.eq("agent_name", agent_name)
         if status:
             query = query.eq("status", status)
-        query = query.order("created_at", desc=True).limit(limit)
+        query = query.order("created_at", desc=True).range(offset, offset + limit - 1)
 
         def op():
             return query.execute()
 
         result = self._retry_with_backoff(op)
         return result.data or []
+
+    def get_pending_tasks(self, agent_name: str = None, task_type: str = None, limit: int = 10) -> List[Dict]:
+        query = (
+            self.supabase.table("agent_tasks")
+            .select("*")
+            .eq("user_id", self.user_id)
+            .eq("status", "pending")
+        )
+        if agent_name:
+            query = query.eq("agent_name", agent_name)
+        if task_type:
+            query = query.eq("task_type", task_type)
+        query = query.order("priority", desc=True).order("created_at").range(0, limit - 1)
+
+        def op():
+            return query.execute()
+
+        result = self._retry_with_backoff(op)
+        return result.data or []
+
+    def reap_stale_tasks(self, stale_minutes: int = 30) -> int:
+        """Mark tasks stuck in 'running' as failed.
+
+        Called on startup with a service-role client (no user_id) to clean up
+        tasks orphaned by a previous server crash. RLS is bypassed by the
+        service-role key, so no user_id filter is applied.
+        """
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=stale_minutes)).isoformat()
+        try:
+            def op():
+                return (
+                    self.supabase.table("agent_tasks")
+                    .update({
+                        "status": "failed",
+                        "error": f"Reaped on startup: no completion after {stale_minutes}m",
+                        "completed_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    .eq("status", "running")
+                    .lt("started_at", cutoff)
+                    .execute()
+                )
+            result = self._retry_with_backoff(op)
+            return len(result.data) if result.data else 0
+        except Exception as e:
+            logger.error("Failed to reap stale tasks: %s", e)
+            return 0
+
+    def get_task_stats(self) -> Dict:
+        try:
+            counts = {}
+            for status in ("pending", "running", "complete", "failed", "cancelled"):
+                res = self._retry_with_backoff(
+                    lambda s=status: self.supabase.table("agent_tasks")
+                    .select("id", count="exact")
+                    .eq("user_id", self.user_id)
+                    .eq("status", s)
+                    .execute()
+                )
+                counts[status] = res.count or 0
+            return counts
+        except Exception as e:
+            logger.error("Failed to get task stats: %s", e)
+            return {}
 
     # --- Stats ---
 
@@ -630,14 +732,15 @@ class MemoryClient:
         uid = user_id or self.user_id
         try:
             def op():
-                return (
+                q = (
                     self.supabase.table("sync_links")
                     .select("*")
                     .eq("provider", provider)
                     .eq("external_id", external_id)
-                    .eq("user_id", uid)
-                    .execute()
                 )
+                if uid:
+                    q = q.eq("user_id", uid)
+                return q.execute()
 
             response = self._retry_with_backoff(op)
             return response.data[0] if response.data else None
@@ -982,5 +1085,5 @@ def create_memory_client(
     """
     client = MemoryClient(supabase_url, supabase_key, user_id, config)
     if user_token:
-        client.set_user_token(user_token)
+        client.set_user_token(supabase_url, user_token)
     return client

@@ -197,3 +197,54 @@ def create_vault_watcher(
         on_sync_callback=on_sync_callback,
         debounce=debounce,
     )
+
+
+def main() -> None:
+    """CLI entrypoint: continuously watch an Obsidian vault and sync changes to Supabase.
+
+    Required env vars:
+      SUPABASE_URL, SUPABASE_SERVICE_KEY, OBSIDIAN_VAULT_PATH, MEMORY_BRIDGE_USER_ID
+
+    Optional env vars:
+      WATCH_DEBOUNCE          seconds between event and sync trigger (default 2.0)
+      WATCH_FLUSH_INTERVAL    polling interval for flush loop in seconds (default 10.0)
+    """
+    import os
+    import sys
+    import time
+    from client import create_memory_client
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    )
+
+    missing = [v for v in ("SUPABASE_URL", "SUPABASE_SERVICE_KEY", "OBSIDIAN_VAULT_PATH", "MEMORY_BRIDGE_USER_ID") if not os.getenv(v)]
+    if missing:
+        logger.error("Missing required env vars: %s", ", ".join(missing))
+        sys.exit(1)
+
+    supabase_url = os.environ["SUPABASE_URL"]
+    supabase_key = os.environ["SUPABASE_SERVICE_KEY"]
+    vault_path = os.environ["OBSIDIAN_VAULT_PATH"]
+    user_id = os.environ["MEMORY_BRIDGE_USER_ID"]
+    debounce = float(os.getenv("WATCH_DEBOUNCE", str(DEBOUNCE_SECONDS)))
+    flush_interval = float(os.getenv("WATCH_FLUSH_INTERVAL", "10.0"))
+
+    memory_client = create_memory_client(supabase_url, supabase_key, user_id)
+    watcher = create_vault_watcher(vault_path, memory_client, debounce=debounce)
+    watcher.start()
+
+    logger.info("Watching vault at %s for user %s (flush every %.1fs)", vault_path, user_id, flush_interval)
+
+    try:
+        while True:
+            time.sleep(flush_interval)
+            result = watcher.flush_pending()
+            if result.get("status") not in ("no_changes", "cooldown"):
+                logger.info("Sync result: %s", result)
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+    finally:
+        watcher.stop()

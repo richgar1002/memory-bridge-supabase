@@ -248,28 +248,46 @@ class TestNotionWebhookEndpoint:
         assert resp.status_code == 200
         os.environ.pop("NOTION_WEBHOOK_SECRET", None)
 
-    def test_dispatch_creates_client_with_correct_args(self, client):
-        """Background dispatch calls create_memory_client with (url, key) — no service_role kwarg."""
-        import os, unittest.mock as mock, importlib
-
-        os.environ["SUPABASE_URL"] = "https://dispatch-test.supabase.co"
-        os.environ["SUPABASE_SERVICE_KEY"] = "dispatch-test-key"
+    def test_dispatch_skips_when_no_sync_link_found(self, client):
+        """Dispatch logs warning and skips create_memory_client when no user can be resolved."""
+        import os, unittest.mock as mock
         os.environ.pop("NOTION_WEBHOOK_SECRET", None)
-
         payload = b'{"type":"page.created","entity":{"type":"page","id":"abc123"}}'
 
-        with mock.patch("client.create_memory_client") as mock_create:
-            mock_create.return_value = mock.MagicMock()
-            import api as api_module
-            importlib.reload(api_module)
-            from fastapi.testclient import TestClient
-            patched_client = TestClient(api_module.app)
-            patched_client.post("/webhooks/notion", content=payload)
-            mock_create.assert_called_once()
-            _, kwargs = mock_create.call_args
-            # Bug was: create_memory_client(..., service_role=True) which is not a valid kwarg
-            # Correct call: create_memory_client(url, key) with no extra kwargs
-            assert "service_role" not in kwargs, f"service_role should not be passed: {kwargs}"
+        admin_mock = mock.MagicMock()
+        (admin_mock.table.return_value
+         .select.return_value.eq.return_value.eq.return_value
+         .limit.return_value.execute.return_value) = mock.MagicMock(data=[])
 
-        os.environ.pop("SUPABASE_URL", None)
-        os.environ.pop("SUPABASE_SERVICE_KEY", None)
+        with mock.patch("api.get_supabase_admin", return_value=admin_mock):
+            with mock.patch("api.create_memory_client") as mock_create:
+                resp = client.post("/webhooks/notion", content=payload)
+
+        assert resp.status_code == 200
+        mock_create.assert_not_called()
+
+    def test_dispatch_creates_user_scoped_client_from_sync_link(self, client):
+        """Dispatch creates MemoryClient with user_id resolved from sync_links."""
+        import os, unittest.mock as mock
+        os.environ.pop("NOTION_WEBHOOK_SECRET", None)
+        payload = b'{"type":"page.updated","entity":{"type":"page","id":"page-abc"}}'
+
+        admin_mock = mock.MagicMock()
+        (admin_mock.table.return_value
+         .select.return_value.eq.return_value.eq.return_value
+         .limit.return_value.execute.return_value) = mock.MagicMock(
+            data=[{"user_id": "user-resolved"}]
+        )
+
+        with mock.patch("api.get_supabase_admin", return_value=admin_mock):
+            with mock.patch("api.create_memory_client") as mock_create:
+                mock_create.return_value = mock.MagicMock()
+                with mock.patch("webhooks.create_notion_webhook_handler") as mock_handler_factory:
+                    mock_handler_factory.return_value = mock.MagicMock()
+                    resp = client.post("/webhooks/notion", content=payload)
+
+        assert resp.status_code == 200
+        mock_create.assert_called_once()
+        _, kwargs = mock_create.call_args
+        assert kwargs.get("user_id") == "user-resolved"
+        assert "service_role" not in kwargs
